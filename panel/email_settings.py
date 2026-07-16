@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
-from lib.config_store import JsonConfigStore
+try:
+    from lib.config_store import JsonConfigStore
+except ImportError:  # Direct execution through panel/app.py
+    from config_store import JsonConfigStore
 
 
 class EmailSettings:

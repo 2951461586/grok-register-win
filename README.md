@@ -39,6 +39,8 @@ Windows 双击运行的 Grok 注册机面板：
 6. 点 **开始注册**  
 7. 下载 SSO / CPA；不需要的账号文件可勾选 **删除选中**
 
+注册批次中的浏览器任务全部结束后，面板会自动将本批次成功账号转换为 CPA JSON，并等待转换完成后再把任务标记为结束。「重新扫描 CPA」只用于恢复历史遗漏或重试失败记录，正常注册不需要手动点击。
+
 > 若双击窗口一闪就没：请用 `start.bat`，并确认已装 Python 3.10+。
 
 ---
@@ -106,20 +108,26 @@ grok-register-win/
   launcher.py           # 启动器（代理探测）
   grok_register_ttk.py  # 浏览器注册流程与 GUI/CLI 适配层
   config.example.json
-  panel/app.py          # Flask 路由与 CPA 队列
+  panel/app.py          # Flask 路由与依赖装配
   panel/account_store.py
+  panel/cpa_service.py
   panel/email_settings.py
+  panel/job_manager.py
+  panel/panel_log.py
   lib/registration_runner.py
   lib/browser_proxy.py
   lib/process_control.py
   lib/config_store.py
+  lib/grok2api_pool.py
   lib/sso2cpa_core.py   # SSO → CPA
+  tools/                # 批处理与诊断命令
+  scripts/              # Windows 自动启动维护脚本
+  data/accounts/        # 注册账号产出
   data/logs/            # 运行日志
   data/cpa/             # 已转换 CPA JSON
-  accounts_*.txt        # 注册产出（可勾选删除）
 ```
 
-注册流程、浏览器代理、配置持久化、账号文件和面板设置已经拆分为独立模块。模块职责与调用关系见 [`docs/architecture.md`](docs/architecture.md)。
+注册流程、CPA 队列、面板任务、浏览器代理、配置持久化和账号文件已经拆分为独立模块。模块职责与调用关系见 [`docs/architecture.md`](docs/architecture.md)，目录放置规则见 [`docs/directory-layout.md`](docs/directory-layout.md)。
 
 ---
 
@@ -144,13 +152,38 @@ test.bat
 node --test workers/temp-email-worker/test/otp.test.js
 ```
 
-`test_token.py` 和 `test_endpoints.py` 是需要真实 CPA 凭证的手动诊断脚本，不会被 pytest 收集。脚本默认读取 `data/cpa` 中最新的 `xai-*.json`，也可显式传入：
+需要真实 CPA 凭证的手动诊断命令位于 `tools/diagnostics/`，不会被 pytest 收集。脚本默认读取 `data/cpa` 中最新的 `xai-*.json`，也可显式传入：
 
 ```powershell
-.venv\Scripts\python.exe test_token.py --cpa-file data\cpa\xai-example.json
+.venv\Scripts\python.exe tools\diagnostics\cpa_token_probe.py --cpa-file data\cpa\xai-example.json
+.venv\Scripts\python.exe tools\diagnostics\cpa_endpoint_probe.py --cpa-file data\cpa\xai-example.json
+```
+
+批量转换历史账号：
+
+```powershell
+.venv\Scripts\python.exe tools\convert_batch.py
 ```
 
 诊断输出会隐藏 OAuth Token、SSO、Cookie 和密码。更多开发约定见 [`docs/development.md`](docs/development.md)。
+
+---
+
+## 开机自动启动
+
+以当前 Windows 用户登录时自动启动面板，并立即启动一次：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install-autostart.ps1 -StartNow
+```
+
+自动启动使用 Windows 任务计划程序，任务名为 `GrokRegisterWin`。进程在后台运行，不弹出控制台，也不会自动打开浏览器；面板仍可通过 http://127.0.0.1:8787 访问。日志位于 `data\logs\autostart.log` 和 `data\logs\panel_boot.log`。
+
+取消自动启动：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-autostart.ps1
+```
 
 ---
 

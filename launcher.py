@@ -35,6 +35,18 @@ PANEL_HOST = os.environ.get("PANEL_HOST", "127.0.0.1")
 PANEL_PORT = int(os.environ.get("PANEL_PORT", "8787"))
 PANEL_PASSWORD = os.environ.get("PANEL_PASSWORD", "admin")
 PANEL_AUTH = os.environ.get("PANEL_AUTH", "0").strip().lower() not in ("", "0", "false", "no")
+AUTOSTART_MODE = os.environ.get("GROK_AUTOSTART", "0").strip().lower() not in (
+    "",
+    "0",
+    "false",
+    "no",
+)
+OPEN_BROWSER = os.environ.get("GROK_OPEN_BROWSER", "1").strip().lower() not in (
+    "",
+    "0",
+    "false",
+    "no",
+)
 
 
 def log(msg: str) -> None:
@@ -82,7 +94,11 @@ def save_config(cfg: dict) -> None:
 
 
 def ensure_dirs() -> None:
-    for p in (ROOT / "data" / "logs", ROOT / "data" / "cpa"):
+    for p in (
+        ROOT / "data" / "accounts",
+        ROOT / "data" / "logs",
+        ROOT / "data" / "cpa",
+    ):
         p.mkdir(parents=True, exist_ok=True)
 
 
@@ -195,21 +211,24 @@ def _main_impl() -> int:
     except Exception:
         boot_f = subprocess.DEVNULL
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(ROOT),
-        env=env,
-        stdout=boot_f,
-        stderr=subprocess.STDOUT,
-    )
+    popen_kwargs = {
+        "cwd": str(ROOT),
+        "env": env,
+        "stdout": boot_f,
+        "stderr": subprocess.STDOUT,
+    }
+    if os.name == "nt" and AUTOSTART_MODE:
+        popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    proc = subprocess.Popen(cmd, **popen_kwargs)
 
     if wait_health(25.0):
         url = f"http://{PANEL_HOST}:{PANEL_PORT}/"
         log(f"[+] panel ready: {url}")
-        try:
-            webbrowser.open(url)
-        except Exception as e:
-            log(f"[!] open browser failed: {e}")
+        if OPEN_BROWSER:
+            try:
+                webbrowser.open(url)
+            except Exception as e:
+                log(f"[!] open browser failed: {e}")
     else:
         log("[!] panel health check timeout")
         log(f"[!] see {panel_log}")

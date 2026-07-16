@@ -73,14 +73,14 @@
 
       <section id="register" class="section-block split-grid">
         <article class="panel">
-          <div class="panel-header"><div><h2>注册任务</h2><p>创建新的浏览器注册批次</p></div><span class="pill neutral" id="job_badge">待命</span></div>
+          <div class="panel-header"><div><h2>注册任务</h2><p>批次完成后自动生成 CPA JSON</p></div><span class="pill neutral" id="job_badge">待命</span></div>
           <div class="control-row">
             <label class="field compact"><span>注册数量</span><input type="number" id="count" min="1" max="500" value="1"/></label>
             <button class="button success command" id="btn_start" type="button" onclick="startJob()"><i data-lucide="play"></i><span>开始注册</span></button>
             <button class="icon-button danger" id="btn_stop" type="button" onclick="stopJob()" title="停止任务" aria-label="停止任务"><i data-lucide="square"></i></button>
           </div>
           <div class="panel-status" id="cpa_hint">正在读取 CPA 状态</div>
-          <div class="panel-actions"><button class="button secondary" type="button" onclick="backfillCpa()"><i data-lucide="refresh-cw"></i><span>补转 CPA</span></button></div>
+          <div class="panel-actions"><button class="button secondary" type="button" onclick="backfillCpa()"><i data-lucide="refresh-cw"></i><span>重新扫描 CPA</span></button></div>
         </article>
 
         <article class="panel compact-panel">

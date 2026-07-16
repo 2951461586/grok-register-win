@@ -46,12 +46,14 @@ from browser_proxy import (
     prepare_browser_proxy as build_browser_proxy,
 )
 from config_store import ConfigError, JsonConfigStore
+from grok2api_pool import Grok2ApiPoolPublisher, normalize_sso_token, remote_api_bases
 from registration_runner import RegistrationActions, RegistrationRunner, RegistrationSummary
 from runtime_log import get_runtime_logger
 
 
 CONFIG_FILE = os.path.join(ROOT_DIR, "config.json")
 CONFIG_STORE = JsonConfigStore(CONFIG_FILE)
+ACCOUNTS_DIR = os.path.join(ROOT_DIR, "data", "accounts")
 RUNTIME_LOGGER = get_runtime_logger(
     "grok-register", os.path.join(ROOT_DIR, "data", "logs", "runtime.log")
 )
@@ -128,6 +130,12 @@ def save_config():
         CONFIG_STORE.save(config)
     except ConfigError as exc:
         print(f"保存配置失败: {exc}")
+
+
+def new_accounts_output_file():
+    os.makedirs(ACCOUNTS_DIR, exist_ok=True)
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    return os.path.join(ACCOUNTS_DIR, f"accounts_{timestamp}.txt")
 
 
 def ensure_stable_python_runtime():
@@ -353,177 +361,38 @@ def resolve_grok2api_local_token_file():
 
 
 def _normalize_sso_token(raw_token):
-    token = str(raw_token or "").strip()
-    if token.startswith("sso="):
-        token = token[4:]
-    return token
+    return normalize_sso_token(raw_token)
+
+
+def _grok2api_publisher():
+    return Grok2ApiPoolPublisher(
+        root_dir=ROOT_DIR,
+        config_getter=lambda: config,
+        http_get=http_get,
+        http_post=http_post,
+    )
 
 
 def add_token_to_grok2api_local_pool(raw_token, email="", log_callback=None):
-    token = _normalize_sso_token(raw_token)
-    if not token:
-        return False
-    token_file = resolve_grok2api_local_token_file()
-    pool_name = str(config.get("grok2api_pool_name", "ssoBasic") or "ssoBasic").strip()
-    if not pool_name:
-        pool_name = "ssoBasic"
-    os.makedirs(os.path.dirname(token_file), exist_ok=True)
-    data = {}
-    if os.path.exists(token_file):
-        try:
-            with open(token_file, "r", encoding="utf-8") as f:
-                data = json.load(f) or {}
-        except Exception:
-            data = {}
-    if not isinstance(data, dict):
-        data = {}
-    pool = data.get(pool_name)
-    if not isinstance(pool, list):
-        pool = []
-    existing = set()
-    for item in pool:
-        if isinstance(item, str):
-            existing.add(_normalize_sso_token(item))
-        elif isinstance(item, dict):
-            existing.add(_normalize_sso_token(item.get("token", "")))
-    if token in existing:
-        if log_callback:
-            log_callback(f"[*] grok2api 本地池已存在 token: {pool_name}")
-        return True
-    entry = {"token": token, "tags": ["auto-register"], "note": email}
-    pool.append(entry)
-    data[pool_name] = pool
-    with open(token_file, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    if log_callback:
-        log_callback(f"[+] 已写入 grok2api 本地池: {pool_name} ({token_file})")
-    return True
+    return _grok2api_publisher().add_local(
+        raw_token, email=email, log_callback=log_callback
+    )
 
 
 def get_grok2api_remote_api_bases(base):
-    """生成 grok2api 管理 API 候选根路径。
-
-    参数:
-      - base str: 用户配置的 grok2api 远端地址
-
-    返回:
-      - list[str]: 依次尝试的管理 API 根路径
-    """
-    normalized = str(base or "").strip().rstrip("/")
-    if not normalized:
-        return []
-    lower = normalized.lower()
-    candidates = [normalized]
-    if lower.endswith("/admin/api"):
-        return candidates
-    if lower.endswith("/admin"):
-        candidates.append(f"{normalized}/api")
-    else:
-        candidates.append(f"{normalized}/admin/api")
-    seen = set()
-    unique = []
-    for item in candidates:
-        if item not in seen:
-            unique.append(item)
-            seen.add(item)
-    return unique
+    return remote_api_bases(base)
 
 
 def add_token_to_grok2api_remote_pool(raw_token, email="", log_callback=None):
-    token = _normalize_sso_token(raw_token)
-    if not token:
-        return False
-    base = str(config.get("grok2api_remote_base", "") or "").strip().rstrip("/")
-    app_key = str(config.get("grok2api_remote_app_key", "") or "").strip()
-    pool_name = str(config.get("grok2api_pool_name", "ssoBasic") or "ssoBasic").strip() or "ssoBasic"
-    if not base or not app_key:
-        if log_callback:
-            log_callback("[Debug] grok2api 远端未配置 base/app_key，跳过")
-        return False
-    headers = {"Content-Type": "application/json"}
-    query = {"app_key": app_key}
-    pool_map = {"ssoBasic": "basic", "ssoSuper": "super"}
-    remote_pool = pool_map.get(pool_name, "basic")
-    api_bases = get_grok2api_remote_api_bases(base)
-    add_errors = []
-    # 优先使用 add 接口，避免全量覆盖远端池
-    add_payload = {"tokens": [token], "pool": remote_pool, "tags": ["auto-register"]}
-    for api_base in api_bases:
-        endpoint = f"{api_base}/tokens/add"
-        try:
-            resp_add = http_post(
-                endpoint,
-                headers=headers,
-                params=query,
-                json=add_payload,
-                timeout=30,
-            )
-            resp_add.raise_for_status()
-            if log_callback:
-                log_callback(f"[+] 已写入 grok2api 远端池: {pool_name} ({endpoint})")
-            return True
-        except Exception as add_exc:
-            add_errors.append(f"{endpoint}: {add_exc}")
-    if log_callback:
-        log_callback(f"[Debug] /tokens/add 写入失败，尝试 /tokens 全量模式: {'; '.join(add_errors)}")
-
-    # 兜底：旧版全量保存接口
-    current = {}
-    fallback_base = api_bases[0] if api_bases else base
-    for api_base in api_bases or [base]:
-        try:
-            resp = http_get(f"{api_base}/tokens", headers=headers, params=query, timeout=20)
-            if resp.status_code == 200:
-                payload = resp.json()
-                current = payload.get("tokens", {}) if isinstance(payload, dict) else {}
-                fallback_base = api_base
-                break
-        except Exception:
-            continue
-    if not isinstance(current, dict):
-        current = {}
-    pool = current.get(pool_name)
-    if not isinstance(pool, list):
-        pool = []
-    existing = set()
-    for item in pool:
-        if isinstance(item, str):
-            existing.add(_normalize_sso_token(item))
-        elif isinstance(item, dict):
-            existing.add(_normalize_sso_token(item.get("token", "")))
-    if token not in existing:
-        pool.append({"token": token, "tags": ["auto-register"], "note": email})
-    current[pool_name] = pool
-    save_errors = []
-    save_bases = []
-    for item in [fallback_base, *(api_bases or [base])]:
-        if item and item not in save_bases:
-            save_bases.append(item)
-    for api_base in save_bases:
-        try:
-            resp2 = http_post(f"{api_base}/tokens", headers=headers, params=query, json=current, timeout=30)
-            resp2.raise_for_status()
-            if log_callback:
-                log_callback(f"[+] 已写入 grok2api 远端池: {pool_name} ({api_base}/tokens)")
-            return True
-        except Exception as save_exc:
-            save_errors.append(f"{api_base}/tokens: {save_exc}")
-    raise RuntimeError(f"grok2api 远端 /tokens 全量模式写入失败: {'; '.join(save_errors)}")
+    return _grok2api_publisher().add_remote(
+        raw_token, email=email, log_callback=log_callback
+    )
 
 
 def add_token_to_grok2api_pools(raw_token, email="", log_callback=None):
-    if config.get("grok2api_auto_add_local", True):
-        try:
-            add_token_to_grok2api_local_pool(raw_token, email=email, log_callback=log_callback)
-        except Exception as exc:
-            if log_callback:
-                log_callback(f"[Debug] 写入 grok2api 本地池失败: {exc}")
-    if config.get("grok2api_auto_add_remote", False):
-        try:
-            add_token_to_grok2api_remote_pool(raw_token, email=email, log_callback=log_callback)
-        except Exception as exc:
-            if log_callback:
-                log_callback(f"[Debug] 写入 grok2api 远端池失败: {exc}")
+    return _grok2api_publisher().add(
+        raw_token, email=email, log_callback=log_callback
+    )
 
 
 def create_browser_options(browser_proxy=""):
@@ -3820,10 +3689,7 @@ class GrokRegisterGUI:
         self.success_count = 0
         self.fail_count = 0
         self.results = []
-        now = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.accounts_output_file = os.path.join(
-            os.path.dirname(__file__), f"accounts_{now}.txt"
-        )
+        self.accounts_output_file = new_accounts_output_file()
         self.update_stats()
         self._set_running_ui(True)
         self.log(f"[*] 配置已保存，开始执行。目标数量: {count}")
@@ -3907,10 +3773,7 @@ def build_registration_actions():
 
 def run_registration_cli(count):
     controller = CliStopController()
-    accounts_output_file = os.path.join(
-        os.path.dirname(__file__),
-        f"accounts_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.txt",
-    )
+    accounts_output_file = new_accounts_output_file()
     cli_log(f"[*] 终端模式启动，目标数量: {count}")
     cli_log(f"[*] 成功账号将实时保存到: {accounts_output_file}")
     summary = RegistrationSummary()

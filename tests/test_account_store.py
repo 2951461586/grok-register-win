@@ -33,3 +33,18 @@ def test_resolve_file_rejects_traversal_and_non_account_files(tmp_path):
     assert store.resolve_file(account.name) == account.resolve()
     assert store.resolve_file("../accounts_ok.txt") is None
     assert store.resolve_file(other.name) is None
+
+
+def test_reads_new_accounts_directory_and_legacy_root(tmp_path):
+    accounts_dir = tmp_path / "data" / "accounts"
+    accounts_dir.mkdir(parents=True)
+    (accounts_dir / "accounts_new.txt").write_text("new@example.com", encoding="utf-8")
+    (tmp_path / "accounts_legacy.txt").write_text("legacy@example.com", encoding="utf-8")
+
+    store = AccountStore(tmp_path)
+
+    assert {path.name for path in store.list_files()} == {
+        "accounts_new.txt",
+        "accounts_legacy.txt",
+    }
+    assert store.resolve_file("accounts_new.txt").parent == accounts_dir.resolve()

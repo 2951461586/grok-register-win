@@ -8,22 +8,16 @@ import hashlib
 import io
 import json
 import os
-import queue
 import re
 import secrets
-import subprocess
 import sys
-import threading
-import time
-import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Deque, Dict, List, Optional, Set, Tuple
+from typing import List, Optional, Set, Tuple
 
 from flask import (
     Flask,
@@ -90,13 +84,13 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 # SSO → real CPA (CLIProxyAPI OAuth JSON)
 CPA_DIR = Path(os.environ.get("CPA_DIR", str(BASE_DIR / "data" / "cpa"))).resolve()
 CPA_DIR.mkdir(parents=True, exist_ok=True)
-CPA_INDEX_PATH = CPA_DIR / "index.json"
 CPA_FAILED_PATH = CPA_DIR / "failed.jsonl"
 SSO2CPA_PATH = Path(
     os.environ.get("SSO2CPA_PATH", str(BASE_DIR / "lib"))
 ).resolve()
 AUTO_CPA = os.environ.get("AUTO_CPA", "1").strip() not in ("0", "false", "False", "no")
 CPA_DELAY = float(os.environ.get("CPA_DELAY", "1.0"))
+CPA_BATCH_WAIT_TIMEOUT = float(os.environ.get("CPA_BATCH_WAIT_TIMEOUT", "900"))
 # Optional: talk to local Clash Meta external-controller for node list.
 # Default: external Clash managed by user; node UI is best-effort.
 ENABLE_CLASH_UI = os.environ.get("ENABLE_CLASH_UI", "1").strip() not in (
@@ -128,15 +122,21 @@ except Exception as _e:  # pragma: no cover
     _CPA_CORE_OK = False
     _CPA_CORE_ERR = str(_e)
 
-from config_store import ConfigError, JsonConfigStore  # type: ignore
+from config_store import JsonConfigStore  # type: ignore
 from process_control import terminate_process_tree  # type: ignore
 
 try:
     from panel.account_store import AccountStore
+    from panel.cpa_service import CpaConversionService
     from panel.email_settings import EmailSettings
+    from panel.job_manager import RegistrationJobManager
+    from panel.panel_log import PanelLog
 except ImportError:  # Direct execution: python panel/app.py
     from account_store import AccountStore
+    from cpa_service import CpaConversionService
     from email_settings import EmailSettings
+    from job_manager import RegistrationJobManager
+    from panel_log import PanelLog
 
 HK_RE = re.compile(r"(香港|Hong\s*Kong|\bHK\b|🇭🇰)", re.I)
 
@@ -147,60 +147,8 @@ app.config.update(
     SESSION_COOKIE_SAMESITE="Strict",
 )
 
-# --------------- job state ---------------
-_job_lock = threading.Lock()
-_job: Dict = {
-    "running": False,
-    "stop": False,
-    "pid": None,
-    "started_at": None,
-    "finished_at": None,
-    "count": 0,
-    "success": 0,
-    "fail": 0,
-    "current_round": 0,
-    "current_node": "",
-    "node_mode": "fixed",  # fixed | rotate_on_fail | rotate_each
-    "node_list": [],
-    "node_index": 0,
-    "log_path": "",
-    "last_error": "",
-    "status": "idle",
-}
-_logs: Deque[str] = deque(maxlen=2000)
-_proc: Optional[subprocess.Popen] = None
-
-# --------------- CPA auto-convert queue ---------------
-_cpa_lock = threading.Lock()
-_cpa_q: "queue.Queue[Optional[dict]]" = queue.Queue()
-_cpa_state: Dict = {
-    "enabled": AUTO_CPA,
-    "core_ok": _CPA_CORE_OK,
-    "core_error": _CPA_CORE_ERR,
-    "pending": 0,
-    "ok": 0,
-    "fail": 0,
-    "running": False,
-    "last_error": "",
-    "last_ok_email": "",
-}
-_cpa_done: Set[str] = set()  # sso fingerprints already converted
-_cpa_inflight: Set[str] = set()
-_cpa_worker_start_lock = threading.Lock()
-_cpa_worker_started = False
-
-
-def log_line(msg: str):
-    ts = datetime.now().strftime("%H:%M:%S")
-    line = f"[{ts}] {msg}"
-    _logs.append(line)
-    path = _job.get("log_path")
-    if path:
-        try:
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
-        except OSError as exc:
-            print(f"[Debug] 写入面板日志失败: {exc}", file=sys.stderr)
+_panel_log = PanelLog(max_lines=2000)
+log_line = _panel_log.write
 
 
 def require_login():
@@ -244,73 +192,20 @@ parse_line = _account_store.parse_line
 decode_sso_meta = _account_store.decode_sso_meta
 unique_accounts = _account_store.unique
 
-
-def safe_filename_part(s: str) -> str:
-    s = re.sub(r"[^\w.@+-]+", "_", s or "unknown")
-    return s[:80] or "unknown"
-
-
-def account_line_set() -> Set[str]:
-    return _account_store.line_set()
-
-
-def load_cpa_index() -> None:
-    """Load converted SSO fingerprints + counts from disk."""
-    global _cpa_done
-    done: Set[str] = set()
-    ok_count = 0
-    if CPA_INDEX_PATH.exists():
-        try:
-            data = json.loads(CPA_INDEX_PATH.read_text(encoding="utf-8"))
-            items = data.get("items") if isinstance(data, dict) else data
-            if isinstance(items, dict):
-                for fp, meta in items.items():
-                    done.add(fp)
-                    if isinstance(meta, dict) and meta.get("file"):
-                        ok_count += 1
-            elif isinstance(items, list):
-                for it in items:
-                    if isinstance(it, dict) and it.get("fp"):
-                        done.add(it["fp"])
-                        ok_count += 1
-        except (OSError, UnicodeError, json.JSONDecodeError, AttributeError) as exc:
-            log_line(f"[Debug] 读取 CPA 索引失败，将扫描现有文件: {exc}")
-    # also scan existing json files
-    for p in CPA_DIR.glob("xai-*.json"):
-        try:
-            obj = json.loads(p.read_text(encoding="utf-8"))
-            sso = normalize_sso(obj.get("sso") or "")
-            if sso:
-                done.add(sso_fingerprint(sso))
-                ok_count = max(ok_count, 1)
-        except (OSError, UnicodeError, json.JSONDecodeError, AttributeError) as exc:
-            log_line(f"[Debug] 跳过无法解析的 CPA 文件 {p.name}: {exc}")
-            continue
-    with _cpa_lock:
-        _cpa_done = done
-        if ok_count and not _cpa_state.get("ok"):
-            _cpa_state["ok"] = len(done)
-
-
-def save_cpa_index_item(fp: str, meta: dict) -> None:
-    items: Dict[str, dict] = {}
-    if CPA_INDEX_PATH.exists():
-        try:
-            data = json.loads(CPA_INDEX_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("items"), dict):
-                items = data["items"]
-        except Exception:
-            items = {}
-    items[fp] = meta
-    CPA_INDEX_PATH.write_text(
-        json.dumps(
-            {"updated_at": datetime.now().isoformat(timespec="seconds"), "items": items},
-            ensure_ascii=False,
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+_cpa_service = CpaConversionService(
+    account_store=_account_store,
+    cpa_dir=CPA_DIR,
+    config_loader=lambda: load_config(),
+    default_proxy=lambda: PROXY_URL,
+    converter=convert_one,
+    normalize_sso=normalize_sso,
+    fingerprint=sso_fingerprint,
+    safe_filename=cpa_safe_filename,
+    log_callback=log_line,
+    enabled=AUTO_CPA,
+    core_error=_CPA_CORE_ERR,
+    delay=CPA_DELAY,
+)
 
 
 def list_cpa_files() -> List[Path]:
@@ -318,188 +213,24 @@ def list_cpa_files() -> List[Path]:
 
 
 def cpa_stats() -> dict:
-    with _cpa_lock:
-        st = dict(_cpa_state)
-        done_n = len(_cpa_done)
-    files = list_cpa_files()
-    st["files"] = len(files)
-    st["done"] = done_n
-    st["dir"] = str(CPA_DIR)
-    return st
-
-
-def enqueue_cpa_convert(
-    email: str,
-    sso: str,
-    password: str = "",
-    source: str = "",
-    force: bool = False,
-) -> Tuple[bool, str]:
-    """Queue one SSO for real OAuth CPA conversion. Returns (queued, reason)."""
-    if not AUTO_CPA and not force:
-        return False, "auto_cpa disabled"
-    if not _CPA_CORE_OK or convert_one is None:
-        return False, f"sso2cpa core unavailable: {_CPA_CORE_ERR}"
-    sso = normalize_sso(sso)
-    if not sso:
-        return False, "empty sso"
-    fp = sso_fingerprint(sso)
-    with _cpa_lock:
-        if not force and (fp in _cpa_done or fp in _cpa_inflight):
-            return False, "already converted or queued"
-        _cpa_inflight.add(fp)
-        _cpa_state["pending"] = int(_cpa_state.get("pending") or 0) + 1
-    _cpa_q.put(
-        {
-            "email": email or "",
-            "sso": sso,
-            "password": password or "",
-            "source": source or "",
-            "fp": fp,
-            "force": force,
-        }
-    )
-    return True, "queued"
-
-
-def enqueue_new_accounts(before: Set[str]) -> int:
-    """Diff account lines after a round and queue new ones."""
-    after = account_line_set()
-    new_lines = after - before
-    n = 0
-    for line in new_lines:
-        info = parse_line(line)
-        ok, _ = enqueue_cpa_convert(
-            email=info.get("email") or "",
-            sso=info.get("sso") or "",
-            password=info.get("password") or "",
-            source="register",
-        )
-        if ok:
-            n += 1
-    return n
+    return _cpa_service.status()
 
 
 def enqueue_missing_accounts(limit: int = 500) -> int:
-    """Queue accounts that have SSO but no CPA file yet."""
-    n = 0
-    for acc in unique_accounts():
-        if n >= limit:
-            break
-        ok, _ = enqueue_cpa_convert(
-            email=acc.get("email") or "",
-            sso=acc.get("sso") or "",
-            password=acc.get("password") or "",
-            source=acc.get("source") or "",
-        )
-        if ok:
-            n += 1
-    return n
+    return _cpa_service.enqueue_missing_accounts(limit)
 
 
-def _cpa_worker_loop():
-    log_line(
-        f"[CPA] worker start · core={'ok' if _CPA_CORE_OK else 'FAIL'} · auto={AUTO_CPA} · dir={CPA_DIR}"
+def finalize_batch_cpa(before: Set[str], expected_success: int) -> dict:
+    result = _cpa_service.finalize_batch(
+        before,
+        expected_success,
+        timeout=CPA_BATCH_WAIT_TIMEOUT,
     )
-    if not _CPA_CORE_OK:
-        log_line(f"[CPA] core import error: {_CPA_CORE_ERR}")
-    while True:
-        item = _cpa_q.get()
-        if item is None:
-            break
-        email = item.get("email") or ""
-        sso = item.get("sso") or ""
-        fp = item.get("fp") or sso_fingerprint(sso)
-        with _cpa_lock:
-            _cpa_state["running"] = True
-            _cpa_state["pending"] = max(0, int(_cpa_state.get("pending") or 0) - 1)
-        try:
-            if convert_one is None:
-                raise RuntimeError(f"core missing: {_CPA_CORE_ERR}")
-            try:
-                _cfg = load_config()
-                _cpa_proxy = str(_cfg.get("proxy") or "").strip() or PROXY_URL
-            except Exception:
-                _cpa_proxy = PROXY_URL
-            entry = convert_one(sso, email=email, proxy=_cpa_proxy)
-            # keep password if known (not required by CPA, useful for bookkeeping)
-            if item.get("password") and not entry.get("password"):
-                entry["password"] = item["password"]
-            entry["_source"] = "grok-register-auto-cpa"
-            entry["_source_file"] = item.get("source") or ""
-            email_out = entry.get("email") or email or "unknown"
-            fname = f"xai-{cpa_safe_filename(email_out)}.json"
-            path = CPA_DIR / fname
-            if path.exists():
-                try:
-                    old = json.loads(path.read_text(encoding="utf-8"))
-                    old_fp = sso_fingerprint(normalize_sso(old.get("sso") or ""))
-                except Exception:
-                    old_fp = ""
-                if old_fp and old_fp != fp:
-                    fname = f"xai-{cpa_safe_filename(email_out)}-{fp[:8]}.json"
-                    path = CPA_DIR / fname
-            path.write_text(
-                json.dumps(entry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-            )
-            save_cpa_index_item(
-                fp,
-                {
-                    "email": email_out,
-                    "file": fname,
-                    "at": datetime.now().isoformat(timespec="seconds"),
-                    "auth_kind": entry.get("auth_kind"),
-                },
-            )
-            with _cpa_lock:
-                _cpa_done.add(fp)
-                _cpa_inflight.discard(fp)
-                _cpa_state["ok"] = int(_cpa_state.get("ok") or 0) + 1
-                _cpa_state["last_ok_email"] = email_out
-                _cpa_state["last_error"] = ""
-            log_line(f"[CPA] OK {email_out} -> {fname}")
-        except Exception as e:
-            err = str(e)
-            with _cpa_lock:
-                _cpa_inflight.discard(fp)
-                _cpa_state["fail"] = int(_cpa_state.get("fail") or 0) + 1
-                _cpa_state["last_error"] = err
-            try:
-                with open(CPA_FAILED_PATH, "a", encoding="utf-8") as f:
-                    f.write(
-                        json.dumps(
-                            {
-                                "at": datetime.now().isoformat(timespec="seconds"),
-                                "email": email,
-                                "fp": fp,
-                                "error": err,
-                            },
-                            ensure_ascii=False,
-                        )
-                        + "\n"
-                    )
-            except OSError as log_exc:
-                log_line(f"[Debug] 写入 CPA 失败记录失败: {log_exc}")
-            log_line(f"[CPA] FAIL {email or fp[:12]}: {err}")
-        finally:
-            with _cpa_lock:
-                _cpa_state["running"] = not _cpa_q.empty()
-            if CPA_DELAY > 0:
-                time.sleep(CPA_DELAY)
-            _cpa_q.task_done()
+    return result.as_dict()
 
 
 def start_cpa_worker() -> None:
-    global _cpa_worker_started
-    with _cpa_worker_start_lock:
-        if _cpa_worker_started:
-            return
-        load_cpa_index()
-        thread = threading.Thread(
-            target=_cpa_worker_loop, name="cpa-worker", daemon=True
-        )
-        thread.start()
-        _cpa_worker_started = True
+    _cpa_service.start()
 
 
 def to_grok2api_pool(accounts: List[dict]) -> dict:
@@ -704,236 +435,40 @@ def clash_exit_ip() -> str:
         return f"unknown ({e})"
 
 
-# --------------- job runner ---------------
-def _update_stats_from_log(line: str):
-    if "注册成功" in line or "[+] 注册成功" in line:
-        with _job_lock:
-            _job["success"] = int(_job.get("success") or 0) + 1
-    if "注册失败" in line or "[-] 注册失败" in line:
-        with _job_lock:
-            _job["fail"] = int(_job.get("fail") or 0) + 1
-
-
-def _run_one_round(round_no: int, total: int) -> bool:
-    """Run register_count=1 once. Return True if success detected."""
-    global _proc
-    cfg = load_config()
-    cfg["register_count"] = 1
-    cfg["proxy"] = resolve_proxy_url()
+def set_proxy_url(proxy: str) -> None:
     global PROXY_URL
-    PROXY_URL = cfg["proxy"]
-    os.environ["GROK_PROXY"] = PROXY_URL
-    cfg.setdefault("email_provider", "tempmailer")
-    save_config(cfg)
-
-    env = os.environ.copy()
-    env["PYTHONUNBUFFERED"] = "1"
-    # Windows / local: use system Chrome/Edge; allow override
-    if os.name == "nt":
-        if not env.get("BROWSER_PATH"):
-            for cand in (
-                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-            ):
-                if Path(cand).exists():
-                    env["BROWSER_PATH"] = cand
-                    break
-    else:
-        env["DISPLAY"] = env.get("DISPLAY") or ":0"
-        env.setdefault("BROWSER_PATH", env.get("BROWSER_PATH") or "")
-
-    log_line(f"=== 第 {round_no}/{total} 轮开始 · 节点 {_job.get('current_node') or '外部Clash'} ===")
-    log_line(f"[*] proxy={PROXY_URL} python={VENV_PYTHON}")
-    cmd = [
-        VENV_PYTHON,
-        "-u",
-        str(MAIN_SCRIPT),
-        "cli",
-    ]
-    try:
-        _proc = subprocess.Popen(
-            cmd,
-            cwd=str(BASE_DIR),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            env=env,
-            text=True,
-            bufsize=1,
-        )
-    except Exception as e:
-        log_line(f"[!] 启动失败: {e}")
-        return False
-
-    with _job_lock:
-        _job["pid"] = _proc.pid
-
-    # send start
-    try:
-        assert _proc.stdin is not None
-        _proc.stdin.write("start\n")
-        _proc.stdin.flush()
-    except Exception as e:
-        log_line(f"[!] 写入 start 失败: {e}")
-
-    success = False
-    failed = False
-    assert _proc.stdout is not None
-    for line in _proc.stdout:
-        if _job.get("stop"):
-            log_line("[!] 收到停止指令，终止当前轮")
-            terminate_process_tree(_proc, log_callback=log_line)
-            break
-        line = line.rstrip("\n")
-        if not line:
-            continue
-        log_line(line)
-        if "注册成功" in line or "[+] 注册成功" in line:
-            success = True
-        if "注册失败" in line or "[-] 注册失败" in line:
-            failed = True
-        if "任务结束" in line and ("成功" in line or "失败" in line):
-            # final summary line often has both
-            pass
-
-    try:
-        _proc.wait(timeout=30)
-    except subprocess.TimeoutExpired:
-        log_line(f"[Debug] 注册子进程 pid={_proc.pid} 超时未退出，清理其进程树")
-        terminate_process_tree(_proc, log_callback=log_line)
-    with _job_lock:
-        _job["pid"] = None
-    _proc = None
-
-    if success and not failed:
-        return True
-    if success:
-        return True
-    return False
+    PROXY_URL = proxy
+    os.environ["GROK_PROXY"] = proxy
 
 
-def _next_node(nodes: List[str], index: int) -> Tuple[str, int]:
-    if not nodes:
-        return "", 0
-    index = (index + 1) % len(nodes)
-    return nodes[index], index
+_job_manager = RegistrationJobManager(
+    base_dir=BASE_DIR,
+    log_dir=LOG_DIR,
+    python=VENV_PYTHON,
+    main_script=MAIN_SCRIPT,
+    panel_log=_panel_log,
+    account_store=_account_store,
+    cpa_service=_cpa_service,
+    config_loader=load_config,
+    config_saver=save_config,
+    proxy_resolver=resolve_proxy_url,
+    proxy_setter=set_proxy_url,
+    exit_ip_probe=clash_exit_ip,
+    process_terminator=terminate_process_tree,
+    cpa_wait_timeout=CPA_BATCH_WAIT_TIMEOUT,
+)
 
 
-def job_worker(count: int, node: str = "", node_mode: str = "fixed", node_list: Optional[List[str]] = None):
-    """Run register rounds. Node switching is intentionally not managed here —
-    user selects nodes in their own Clash client."""
-    global _job
-    try:
-        with _job_lock:
-            _job["running"] = True
-            _job["stop"] = False
-            _job["status"] = "running"
-            _job["count"] = count
-            _job["success"] = 0
-            _job["fail"] = 0
-            _job["current_round"] = 0
-            _job["node_mode"] = "external"
-            _job["node_list"] = []
-            _job["current_node"] = "external-clash"
-            _job["started_at"] = datetime.now().isoformat(timespec="seconds")
-            _job["finished_at"] = None
-            _job["last_error"] = ""
-
-        proxy_now = resolve_proxy_url()
-        global PROXY_URL
-        PROXY_URL = proxy_now
-        os.environ["GROK_PROXY"] = proxy_now
-        try:
-            cfg0 = load_config()
-            cfg0["proxy"] = proxy_now
-            save_config(cfg0)
-        except ConfigError as exc:
-            log_line(f"[Debug] 保存自动探测代理失败: {exc}")
-        log_line(f"[*] 使用外部 Clash 代理: {proxy_now}（节点请在 Clash 客户端选择）")
-        log_line(f"[*] 出口探测: {clash_exit_ip()}")
-
-        for i in range(1, count + 1):
-            if _job.get("stop"):
-                log_line("[!] 用户停止，结束任务")
-                break
-
-            with _job_lock:
-                _job["current_round"] = i
-
-            before_lines = account_line_set()
-            ok = _run_one_round(i, count)
-            if ok:
-                with _job_lock:
-                    _job["success"] = int(_job.get("success") or 0) + 1
-                log_line(f"[+] 第 {i} 轮成功（累计成功 {_job['success']}）")
-                if AUTO_CPA:
-                    time.sleep(0.8)
-                    queued = enqueue_new_accounts(before_lines)
-                    if queued:
-                        log_line(f"[CPA] 本轮新账号入队转换: {queued}")
-                    else:
-                        queued2 = enqueue_missing_accounts(limit=3)
-                        if queued2:
-                            log_line(f"[CPA] 未匹配到新行，补队最近未转换: {queued2}")
-                        else:
-                            log_line("[CPA] 本轮未发现可转换的新 SSO（可能文件未写出）")
-            else:
-                with _job_lock:
-                    _job["fail"] = int(_job.get("fail") or 0) + 1
-                log_line(f"[-] 第 {i} 轮失败（累计失败 {_job['fail']}），继续下一轮")
-
-            time.sleep(1)
-
-        log_line(
-            f"[*] 全部结束：成功 {_job.get('success')} | 失败 {_job.get('fail')} / 目标 {count}"
-        )
-    except Exception as e:
-        log_line(f"[!] 任务异常: {e}")
-        log_line(traceback.format_exc())
-        with _job_lock:
-            _job["last_error"] = str(e)
-    finally:
-        with _job_lock:
-            _job["running"] = False
-            _job["status"] = "idle"
-            _job["finished_at"] = datetime.now().isoformat(timespec="seconds")
-            _job["pid"] = None
+def job_worker(count: int, node: str = "", node_mode: str = "fixed", node_list=None):
+    return _job_manager.run_batch(count)
 
 
 def start_job(count: int, node: str = "", node_mode: str = "fixed") -> Tuple[bool, str]:
-    with _job_lock:
-        if _job.get("running"):
-            return False, "已有任务在运行"
-    if count < 1 or count > 500:
-        return False, "轮数范围 1-500"
-
-    log_path = LOG_DIR / f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
-    with _job_lock:
-        _job["log_path"] = str(log_path)
-    _logs.clear()
-    log_line(f"任务创建：轮数={count} proxy={PROXY_URL}（节点由本机 Clash 管理）")
-
-    th = threading.Thread(
-        target=job_worker,
-        args=(count,),
-        daemon=True,
-    )
-    th.start()
-    return True, "已启动"
+    return _job_manager.start(count)
 
 
 def stop_job() -> Tuple[bool, str]:
-    global _proc
-    with _job_lock:
-        if not _job.get("running"):
-            return False, "当前没有运行中的任务"
-        _job["stop"] = True
-    log_line("[!] 正在停止…")
-    p = _proc
-    terminate_process_tree(p, log_callback=log_line)
-    return True, "已发送停止"
+    return _job_manager.stop()
 
 
 # --------------- routes ---------------
@@ -1287,9 +822,14 @@ def api_job_status():
     need = require_login()
     if need:
         return need
-    with _job_lock:
-        job = dict(_job)
-    return jsonify({"ok": True, "job": job, "logs": list(_logs), "cpa": cpa_stats()})
+    return jsonify(
+        {
+            "ok": True,
+            "job": _job_manager.snapshot(),
+            "logs": _panel_log.lines(),
+            "cpa": cpa_stats(),
+        }
+    )
 
 
 @app.get("/api/cpa/status")
@@ -1351,7 +891,7 @@ def health():
         {
             "ok": True,
             "files": len(list_account_files()),
-            "running": bool(_job.get("running")),
+            "running": bool(_job_manager.snapshot().get("running")),
             "cpa": cpa_stats(),
         }
     )

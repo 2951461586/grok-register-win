@@ -12,8 +12,17 @@ from typing import Callable, List, Optional, Tuple
 
 
 class AccountStore:
-    def __init__(self, base_dir: Path, log_callback: Optional[Callable[[str], None]] = None):
+    def __init__(
+        self,
+        base_dir: Path,
+        log_callback: Optional[Callable[[str], None]] = None,
+        accounts_dir: Optional[Path] = None,
+    ):
         self.base_dir = Path(base_dir).resolve()
+        self.accounts_dir = Path(
+            accounts_dir or (self.base_dir / "data" / "accounts")
+        ).resolve()
+        self.accounts_dir.mkdir(parents=True, exist_ok=True)
         self.log_callback = log_callback
 
     def _log(self, message: str) -> None:
@@ -21,7 +30,9 @@ class AccountStore:
             self.log_callback(message)
 
     def list_files(self) -> List[Path]:
-        files = list(self.base_dir.glob("accounts_*.txt"))
+        files = list(self.accounts_dir.glob("accounts_*.txt"))
+        files.extend(self.base_dir.glob("accounts_*.txt"))
+        files = list(dict.fromkeys(path.resolve() for path in files))
         try:
             return sorted(files, key=lambda path: path.stat().st_mtime, reverse=True)
         except OSError as exc:
@@ -90,7 +101,8 @@ class AccountStore:
             return None
         if not re.fullmatch(r"accounts_[\w.-]+\.txt", name):
             return None
-        path = (self.base_dir / name).resolve()
-        if path.parent != self.base_dir or not path.exists():
-            return None
-        return path
+        for directory in (self.accounts_dir, self.base_dir):
+            path = (directory / name).resolve()
+            if path.parent == directory and path.exists():
+                return path
+        return None

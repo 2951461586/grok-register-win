@@ -82,7 +82,7 @@ async function startJob(){
   try{const result=await api('/api/job/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({count})});toast(result.message||'已启动');poll()}catch(error){toast('启动失败: '+error.message)}
 }
 async function stopJob(){try{const result=await api('/api/job/stop',{method:'POST'});toast(result.message||'已停止')}catch(error){toast('停止失败: '+error.message)} }
-async function backfillCpa(){try{const result=await api('/api/cpa/backfill',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({limit:200})});toast(result.message||'已入队');poll()}catch(error){toast('补转失败: '+error.message)} }
+async function backfillCpa(){try{const result=await api('/api/cpa/backfill',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({limit:200})});toast(result.message||'已重新扫描');poll()}catch(error){toast('重新扫描失败: '+error.message)} }
 function clearLogView(){document.getElementById('logbox').textContent='';lastLogLen=0}
 async function poll(){
   try{
@@ -92,7 +92,7 @@ async function poll(){
     document.getElementById('st_success').textContent=String(job.success||0); document.getElementById('st_fail').textContent=String(job.fail||0);
     document.getElementById('st_sf').textContent=`${job.success||0} / ${job.fail||0}`; document.getElementById('st_round').textContent=`${job.current_round||0} / ${job.count||0}`;
     document.getElementById('btn_start').disabled=!!job.running; document.getElementById('btn_stop').disabled=!job.running;
-    const badge=document.getElementById('job_badge'); badge.textContent=job.running?'运行中':'待命'; badge.className='pill '+(job.running?'':'neutral');
+    const badge=document.getElementById('job_badge'); badge.textContent=job.status==='converting_cpa'?'转换 CPA':(job.running?'运行中':'待命'); badge.className='pill '+(job.running?'':'neutral');
     document.getElementById('st_cpa_ok').textContent=String(cpa.files||0); document.getElementById('st_cpa_q').textContent=`${cpa.pending||0}待 / ${cpa.ok||0}成 / ${cpa.fail||0}败`;
     const core=cpa.core_ok?'转换核心就绪':'转换核心异常'; const last=cpa.last_ok_email?` · 最近 ${cpa.last_ok_email}`:''; const error=cpa.last_error?` · ${cpa.last_error}`:'';
     document.getElementById('cpa_hint').textContent=`自动 CPA ${cpa.enabled?'已开启':'已关闭'} · ${core} · ${cpa.files||0} 个文件${last}${error}`;
