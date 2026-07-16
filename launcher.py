@@ -18,8 +18,15 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent
+LIB_DIR = ROOT / "lib"
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+from config_store import ConfigError, JsonConfigStore
+
 CONFIG = ROOT / "config.json"
 CONFIG_EXAMPLE = ROOT / "config.example.json"
+CONFIG_STORE = JsonConfigStore(CONFIG)
 VENV_PY = ROOT / ".venv" / "Scripts" / "python.exe"
 if not VENV_PY.exists():
     VENV_PY = ROOT / ".venv" / "bin" / "python"
@@ -27,6 +34,7 @@ if not VENV_PY.exists():
 PANEL_HOST = os.environ.get("PANEL_HOST", "127.0.0.1")
 PANEL_PORT = int(os.environ.get("PANEL_PORT", "8787"))
 PANEL_PASSWORD = os.environ.get("PANEL_PASSWORD", "admin")
+PANEL_AUTH = os.environ.get("PANEL_AUTH", "0").strip().lower() not in ("", "0", "false", "no")
 
 
 def log(msg: str) -> None:
@@ -63,14 +71,14 @@ def ensure_config() -> dict:
             raise SystemExit("missing config.example.json")
         shutil.copyfile(CONFIG_EXAMPLE, CONFIG)
         log(f"[*] created {CONFIG.name}")
-    return json.loads(CONFIG.read_text(encoding="utf-8-sig"))
+    try:
+        return CONFIG_STORE.load()
+    except ConfigError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def save_config(cfg: dict) -> None:
-    CONFIG.write_text(
-        json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    CONFIG_STORE.save(cfg)
 
 
 def ensure_dirs() -> None:
@@ -154,7 +162,8 @@ def _main_impl() -> int:
     log(f"Dir: {ROOT}")
     log(f"Python: {python_bin()}")
     log(f"Proxy: {proxy}")
-    log(f"Panel: http://{PANEL_HOST}:{PANEL_PORT}  password: {PANEL_PASSWORD}")
+    auth_status = "password enabled" if PANEL_AUTH else "local access only"
+    log(f"Panel: http://{PANEL_HOST}:{PANEL_PORT}  auth: {auth_status}")
     log("Use your own Clash for subscription/nodes. This app does not embed Clash.")
     log("======================================")
     check_proxy(proxy)

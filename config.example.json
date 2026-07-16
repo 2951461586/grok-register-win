@@ -4,9 +4,10 @@
   "enable_nsfw": true,
   "register_count": 1,
   "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
-  "email_provider": "tempmailer",
+  "email_provider": "local_worker",
   "email_failover": true,
   "email_providers": [
+    "local_worker",
     "tempmailer",
     "duckmail",
     "yyds",
@@ -17,6 +18,9 @@
   "tempmailer_domains": [
     "bluenode.cc"
   ],
+  "local_worker_api_base": "https://temp-email-worker.zhuhaoyi181.workers.dev",
+  "local_worker_admin_token": "",
+  "local_worker_domain": "liziai.cloud",
   "duckmail_api_key": "",
   "cloudflare_api_base": "",
   "cloudflare_api_key": "",

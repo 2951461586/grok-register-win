@@ -43,7 +43,7 @@ DEFAULT_SCOPE = (
 GROK_REFERRER = "grok-build"
 GROK_VERSION = "0.2.93"
 GROK_TOKEN_UA = f"grok-pager/{GROK_VERSION} grok-shell/{GROK_VERSION} (linux; x86_64)"
-NEXT_ACTION_ID = "4005315a1d7e426de592990bb54bb37471f39dd6d2"
+NEXT_ACTION_ID = "401b73e22a5e68737d0037e1aa449fef82cd1b35fb"
 BASE_URL = "https://cli-chat-proxy.grok.com/v1"
 
 
@@ -243,6 +243,78 @@ def browser_headers(method: str = "GET", referer: str = "", next_action: str = "
     return h
 
 
+def extract_next_action_id(html: str, fallback: str = NEXT_ACTION_ID) -> str:
+    """Dynamically extract Next.js Server Action ID from consent page HTML.
+
+    Next.js generates action IDs at build time; they change on each deploy.
+    The hardcoded NEXT_ACTION_ID may become stale, so we try to extract the
+    current ID from the page's RSC flight data.
+    """
+    if not html:
+        return fallback
+
+    # Pattern 1: Explicit $ACTION_ID_ marker (Next.js internal format)
+    m = re.search(r'\$ACTION_ID_([a-f0-9]{32,64})', html)
+    if m:
+        return m.group(1)
+
+    # Pattern 2: "actionId" or "id" key with hex value in JSON structures
+    for pat in (
+        r'"actionId"\s*:\s*"([a-f0-9]{32,64})"',
+        r'"id"\s*:\s*"([a-f0-9]{32,64})"\s*[,}]',
+    ):
+        m = re.search(pat, html)
+        if m:
+            return m.group(1)
+
+    # Pattern 3: Hex strings in __next_f.push() flight data chunks
+    for chunk in re.findall(r'__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]', html):
+        try:
+            unescaped = chunk.encode('utf-8').decode('unicode_escape')
+        except Exception:
+            unescaped = chunk
+        candidates = re.findall(r'([a-f0-9]{40,44})', unescaped)
+        if candidates:
+            return candidates[0]
+
+    # Pattern 4: Broad search for hex strings near consent/allow keywords
+    lower_html = html.lower()
+    for keyword in ("consent", "allow", "authorize"):
+        idx = lower_html.find(keyword)
+        if idx >= 0:
+            window = html[max(0, idx - 3000):idx + 3000]
+            candidates = re.findall(r'["\']([a-f0-9]{40,44})["\']', window)
+            if candidates:
+                return candidates[0]
+
+    # Pattern 5: Search JS chunk files referenced in the consent page HTML.
+    # In Next.js with Turbopack, action IDs live in JS chunks, not RSC flight data.
+    js_srcs = re.findall(r'src="(/_next/static/chunks/[^"]+\.js)"', html)
+    for chunk_path in js_srcs[:30]:  # limit to avoid too many requests
+        try:
+            chunk_url = f"https://accounts.x.ai{chunk_path}"
+            _session = _session()
+            _resp = _session.get(chunk_url, timeout=15)
+            if _resp.status_code != 200:
+                continue
+            _js = _resp.text
+            # Look for createServerReference with hex action ID
+            m = re.search(r'createServerReference\("([a-f0-9]{32,64})"', _js)
+            if m:
+                # Verify it's related to consent/submit
+                if "consent" in _js.lower() or "submit" in _js.lower():
+                    return m.group(1)
+            # Fallback: any hex string 40-44 chars in a chunk containing ConsentScreen
+            if "ConsentScreen" in _js or "submitOAuth2Consent" in _js:
+                hex_matches = re.findall(r'["\']([a-f0-9]{40,44})["\']', _js)
+                if hex_matches:
+                    return hex_matches[0]
+        except Exception:
+            continue
+
+    return fallback
+
+
 def parse_consent_code(body: str) -> str:
     for line in (body or "").splitlines():
         idx = line.find("{")
@@ -308,6 +380,14 @@ def sso_to_token(sso: str, proxy: str = "") -> dict:
     if "/oauth2/consent" not in final_url:
         raise ConvertError(f"authorize 未进入 consent 页: {final_url}")
 
+    # Dynamically extract Next.js Server Action ID from consent page HTML.
+    # The hardcoded NEXT_ACTION_ID may be stale after xAI redeploys accounts.x.ai.
+    consent_html = resp.text or ""
+    action_id = extract_next_action_id(consent_html, fallback=NEXT_ACTION_ID)
+    if action_id == NEXT_ACTION_ID and consent_html:
+        # Extraction failed; will likely get 404 but try anyway
+        pass
+
     payload = [
         {
             "action": "allow",
@@ -327,18 +407,66 @@ def sso_to_token(sso: str, proxy: str = "") -> dict:
         cres = session.post(
             final_url,
             data=json.dumps(payload, separators=(",", ":")),
-            headers=browser_headers("POST", referer=final_url, next_action=NEXT_ACTION_ID),
+            headers=browser_headers("POST", referer=final_url, next_action=action_id),
             timeout=30,
         )
     except Exception as e:
         raise ConvertError(f"consent 请求失败: {e}") from e
 
     if cres.status_code < 200 or cres.status_code >= 300:
-        raise ConvertError(f"consent HTTP {cres.status_code}: {cres.text[:300]}")
-
-    code = parse_consent_code(cres.text)
-    if not code:
-        raise ConvertError(f"consent 响应缺少 code: {cres.text[:300]}")
+        # Fallback: submit consent as a regular form POST (progressive enhancement)
+        # The consent page has a <form action="https://auth.x.ai/oauth2/authorize" method="POST">
+        # with hidden inputs + name="action" value="allow" submit button.
+        try:
+            form_data = {
+                "client_id": CLIENT_ID,
+                "redirect_uri": REDIRECT_URI,
+                "scope": DEFAULT_SCOPE,
+                "state": state,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "nonce": nonce,
+                "principal_type": "User",
+                "principal_id": "",
+                "referrer": GROK_REFERRER,
+                "action": "allow",
+            }
+            fres = session.post(
+                "https://auth.x.ai/oauth2/authorize",
+                data=form_data,
+                headers={
+                    "User-Agent": browser_headers("GET")["User-Agent"],
+                    "Accept": "text/html,application/xhtml+xml,application/json;q=0.8,*/*;q=0.7",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": "https://accounts.x.ai",
+                    "Referer": final_url,
+                },
+                allow_redirects=False,
+                timeout=30,
+            )
+            # Check redirect Location for code
+            location = str(fres.headers.get("Location") or "")
+            if "code=" in location:
+                code = urllib.parse.parse_qs(urllib.parse.urlparse(location).query).get("code", [""])[0]
+                if code:
+                    # Skip to token exchange
+                    pass
+            if not code and fres.status_code >= 300 and fres.status_code < 400:
+                raise ConvertError(f"consent form POST redirect without code: {location[:300]}")
+            if not code:
+                raise ConvertError(f"consent form POST failed: HTTP {fres.status_code}: {fres.text[:300]}")
+        except ConvertError:
+            raise
+        except Exception as e:
+            raise ConvertError(
+                f"consent HTTP {cres.status_code}: {cres.text[:300]}"
+                f" (action_id={action_id[:16]}... extracted={action_id != NEXT_ACTION_ID})"
+                f" | form fallback also failed: {e}"
+            ) from e
+    else:
+        code = parse_consent_code(cres.text)
+        if not code:
+            raise ConvertError(f"consent 响应缺少 code: {cres.text[:300]}")
 
     try:
         tres = session.post(

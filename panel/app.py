@@ -10,7 +10,7 @@ import json
 import os
 import queue
 import re
-import signal
+import secrets
 import subprocess
 import sys
 import threading
@@ -30,7 +30,7 @@ from flask import (
     Response,
     jsonify,
     redirect,
-    render_template_string,
+    render_template,
     request,
     send_file,
     session,
@@ -45,7 +45,31 @@ PANEL_AUTH = os.environ.get("PANEL_AUTH", "0").strip() not in ("0", "false", "Fa
 PANEL_PASSWORD = os.environ.get("PANEL_PASSWORD", "admin")
 HOST = os.environ.get("PANEL_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PANEL_PORT", "8787"))
-SECRET = os.environ.get("PANEL_SECRET", "grok-register-panel-local-secret")
+
+
+def load_panel_secret(base_dir: Optional[Path] = None) -> str:
+    configured = os.environ.get("PANEL_SECRET", "").strip()
+    if configured:
+        return configured
+    root = Path(base_dir or BASE_DIR)
+    secret_path = root / "data" / ".panel_secret"
+    try:
+        current = secret_path.read_text(encoding="utf-8").strip()
+        if len(current) >= 32:
+            return current
+    except FileNotFoundError:
+        pass
+    secret_path.parent.mkdir(parents=True, exist_ok=True)
+    generated = secrets.token_urlsafe(48)
+    secret_path.write_text(generated + "\n", encoding="utf-8")
+    try:
+        secret_path.chmod(0o600)
+    except OSError:
+        pass
+    return generated
+
+
+SECRET = load_panel_secret()
 CLASH_API = os.environ.get("CLASH_API", "http://127.0.0.1:9090").rstrip("/")
 CLASH_SECRET = os.environ.get("CLASH_SECRET", "")
 # Prefer project venv; Windows uses Scripts\python.exe
@@ -59,7 +83,7 @@ _DEFAULT_PY = (
 VENV_PYTHON = os.environ.get("GROK_PYTHON", _DEFAULT_PY)
 MAIN_SCRIPT = BASE_DIR / "grok_register_ttk.py"
 CONFIG_PATH = BASE_DIR / "config.json"
-PROXY_URL = os.environ.get("GROK_PROXY", "http://127.0.0.1:7890")
+PROXY_URL = os.environ.get("GROK_PROXY", "http://127.0.0.1:7897")
 LOG_DIR = Path(os.environ.get("PANEL_LOG_DIR", str(BASE_DIR / "data" / "logs"))).resolve()
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -104,10 +128,24 @@ except Exception as _e:  # pragma: no cover
     _CPA_CORE_OK = False
     _CPA_CORE_ERR = str(_e)
 
+from config_store import ConfigError, JsonConfigStore  # type: ignore
+from process_control import terminate_process_tree  # type: ignore
+
+try:
+    from panel.account_store import AccountStore
+    from panel.email_settings import EmailSettings
+except ImportError:  # Direct execution: python panel/app.py
+    from account_store import AccountStore
+    from email_settings import EmailSettings
+
 HK_RE = re.compile(r"(香港|Hong\s*Kong|\bHK\b|🇭🇰)", re.I)
 
 app = Flask(__name__)
 app.secret_key = SECRET
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Strict",
+)
 
 # --------------- job state ---------------
 _job_lock = threading.Lock()
@@ -148,6 +186,8 @@ _cpa_state: Dict = {
 }
 _cpa_done: Set[str] = set()  # sso fingerprints already converted
 _cpa_inflight: Set[str] = set()
+_cpa_worker_start_lock = threading.Lock()
+_cpa_worker_started = False
 
 
 def log_line(msg: str):
@@ -159,8 +199,8 @@ def log_line(msg: str):
         try:
             with open(path, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
-        except Exception:
-            pass
+        except OSError as exc:
+            print(f"[Debug] 写入面板日志失败: {exc}", file=sys.stderr)
 
 
 def require_login():
@@ -175,73 +215,34 @@ def require_login():
     return redirect(url_for("login", next=request.path))
 
 
-def list_account_files() -> List[Path]:
-    return sorted(
-        BASE_DIR.glob("accounts_*.txt"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
+def csrf_token() -> str:
+    token = str(session.get("csrf_token") or "")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session["csrf_token"] = token
+    return token
 
 
-def read_account_lines(path: Path) -> List[str]:
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except Exception:
-        return []
-    return [ln.strip() for ln in text.splitlines() if ln.strip()]
+@app.before_request
+def protect_mutating_requests():
+    if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return None
+    if request.endpoint == "login_post":
+        return None
+    expected = str(session.get("csrf_token") or "")
+    supplied = str(request.headers.get("X-CSRF-Token") or "")
+    if not expected or not supplied or not secrets.compare_digest(expected, supplied):
+        return jsonify({"ok": False, "error": "invalid csrf token"}), 403
+    return None
 
 
-def collect_all_accounts() -> List[Tuple[str, str]]:
-    items = []
-    for f in list_account_files():
-        for line in read_account_lines(f):
-            items.append((f.name, line))
-    return items
-
-
-def parse_line(line: str):
-    parts = line.split("----")
-    if len(parts) >= 3:
-        return {
-            "email": parts[0],
-            "password": parts[1],
-            "sso": "----".join(parts[2:]),
-            "raw": line,
-        }
-    return {"email": line, "password": "", "sso": "", "raw": line}
-
-
-def _b64url_json(segment: str):
-    import base64
-
-    try:
-        pad = "=" * (-len(segment) % 4)
-        raw = base64.urlsafe_b64decode(segment + pad)
-        return json.loads(raw.decode("utf-8", "replace"))
-    except Exception:
-        return {}
-
-
-def decode_sso_meta(sso: str) -> dict:
-    """Best-effort parse web SSO JWT payload (not xAI OAuth)."""
-    if not sso or sso.count(".") < 2:
-        return {}
-    return _b64url_json(sso.split(".")[1])
-
-
-def unique_accounts() -> List[dict]:
-    seen = set()
-    out = []
-    for source, line in collect_all_accounts():
-        if line in seen:
-            continue
-        seen.add(line)
-        info = parse_line(line)
-        info["source"] = source
-        meta = decode_sso_meta(info.get("sso") or "")
-        info["session_id"] = meta.get("session_id") or meta.get("sid") or ""
-        out.append(info)
-    return out
+_account_store = AccountStore(BASE_DIR, log_callback=log_line)
+list_account_files = _account_store.list_files
+read_account_lines = _account_store.read_lines
+collect_all_accounts = _account_store.collect
+parse_line = _account_store.parse_line
+decode_sso_meta = _account_store.decode_sso_meta
+unique_accounts = _account_store.unique
 
 
 def safe_filename_part(s: str) -> str:
@@ -250,7 +251,7 @@ def safe_filename_part(s: str) -> str:
 
 
 def account_line_set() -> Set[str]:
-    return {line for _, line in collect_all_accounts()}
+    return _account_store.line_set()
 
 
 def load_cpa_index() -> None:
@@ -272,8 +273,8 @@ def load_cpa_index() -> None:
                     if isinstance(it, dict) and it.get("fp"):
                         done.add(it["fp"])
                         ok_count += 1
-        except Exception:
-            pass
+        except (OSError, UnicodeError, json.JSONDecodeError, AttributeError) as exc:
+            log_line(f"[Debug] 读取 CPA 索引失败，将扫描现有文件: {exc}")
     # also scan existing json files
     for p in CPA_DIR.glob("xai-*.json"):
         try:
@@ -282,7 +283,8 @@ def load_cpa_index() -> None:
             if sso:
                 done.add(sso_fingerprint(sso))
                 ok_count = max(ok_count, 1)
-        except Exception:
+        except (OSError, UnicodeError, json.JSONDecodeError, AttributeError) as exc:
+            log_line(f"[Debug] 跳过无法解析的 CPA 文件 {p.name}: {exc}")
             continue
     with _cpa_lock:
         _cpa_done = done
@@ -414,7 +416,12 @@ def _cpa_worker_loop():
         try:
             if convert_one is None:
                 raise RuntimeError(f"core missing: {_CPA_CORE_ERR}")
-            entry = convert_one(sso, email=email, proxy=PROXY_URL)
+            try:
+                _cfg = load_config()
+                _cpa_proxy = str(_cfg.get("proxy") or "").strip() or PROXY_URL
+            except Exception:
+                _cpa_proxy = PROXY_URL
+            entry = convert_one(sso, email=email, proxy=_cpa_proxy)
             # keep password if known (not required by CPA, useful for bookkeeping)
             if item.get("password") and not entry.get("password"):
                 entry["password"] = item["password"]
@@ -471,8 +478,8 @@ def _cpa_worker_loop():
                         )
                         + "\n"
                     )
-            except Exception:
-                pass
+            except OSError as log_exc:
+                log_line(f"[Debug] 写入 CPA 失败记录失败: {log_exc}")
             log_line(f"[CPA] FAIL {email or fp[:12]}: {err}")
         finally:
             with _cpa_lock:
@@ -483,9 +490,16 @@ def _cpa_worker_loop():
 
 
 def start_cpa_worker() -> None:
-    load_cpa_index()
-    th = threading.Thread(target=_cpa_worker_loop, name="cpa-worker", daemon=True)
-    th.start()
+    global _cpa_worker_started
+    with _cpa_worker_start_lock:
+        if _cpa_worker_started:
+            return
+        load_cpa_index()
+        thread = threading.Thread(
+            target=_cpa_worker_loop, name="cpa-worker", daemon=True
+        )
+        thread.start()
+        _cpa_worker_started = True
 
 
 def to_grok2api_pool(accounts: List[dict]) -> dict:
@@ -509,111 +523,15 @@ def to_grok2api_pool(accounts: List[dict]) -> dict:
 
 
 def load_config() -> dict:
-    if CONFIG_PATH.exists():
-        try:
-            return json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
-        except Exception:
-            pass
-    return {}
+    return JsonConfigStore(CONFIG_PATH).load()
 
 
 def email_config_public(cfg: Optional[dict] = None) -> dict:
-    """Email settings for panel UI (custom maps to cloudflare_* backend)."""
-    c = cfg if isinstance(cfg, dict) else load_config()
-    provider = str(c.get("email_provider") or "tempmailer").strip().lower()
-    # inboxkitten.com 已被 xAI 拒绝，旧配置自动映射为 tempmailer
-    if provider in ("inboxkitten", "inbox_kitten"):
-        provider = "tempmailer"
-    if provider == "cloudflare":
-        ui_provider = "custom"
-    elif provider == "tempmailer":
-        ui_provider = "tempmailer"
-    else:
-        # unknown / unpaid providers -> show as custom if base set, else tempmailer
-        ui_provider = "custom" if c.get("cloudflare_api_base") else "tempmailer"
-    return {
-        "provider": ui_provider,
-        "email_failover": bool(c.get("email_failover", True)),
-        "tempmailer_domain": str(c.get("tempmailer_domain") or c.get("defaultDomains") or "").strip(),
-        "custom_api_base": str(c.get("cloudflare_api_base") or "").strip(),
-        "custom_api_key": str(c.get("cloudflare_api_key") or "").strip(),
-        "custom_auth_mode": (
-            "bearer"
-            if str(c.get("cloudflare_auth_mode") or "").strip().lower()
-            in ("auth", "bearer", "authorization")
-            else str(c.get("cloudflare_auth_mode") or "x-admin-auth").strip()
-        ),
-        "custom_domain": str(c.get("defaultDomains") or "").strip(),
-        "custom_path_accounts": str(
-            c.get("cloudflare_path_accounts") or "/admin/new_address"
-        ).strip(),
-        "custom_path_messages": str(
-            c.get("cloudflare_path_messages") or "/api/mails"
-        ).strip(),
-        "custom_path_token": str(c.get("cloudflare_path_token") or "/api/token").strip(),
-        "hint": (
-            "内置仅 Tempmailer（bluenode.cc 等）。"
-            "InboxKitten 域名已被 xAI 拒绝，已从选项中移除。"
-            "自定义：对接自建临时邮箱 API（兼容 cloudflare_temp_email）。"
-        ),
-    }
+    return EmailSettings(JsonConfigStore(CONFIG_PATH)).public(cfg)
 
 
 def apply_email_config_from_ui(data: dict) -> dict:
-    """Merge panel email form into config.json and return public view."""
-    cfg = load_config()
-    provider = str(data.get("provider") or "tempmailer").strip().lower()
-    if provider in ("inboxkitten", "inbox_kitten"):
-        provider = "tempmailer"
-    if provider not in ("tempmailer", "custom"):
-        raise ValueError("provider 必须是 tempmailer / custom")
-
-    cfg["email_failover"] = bool(data.get("email_failover", True))
-
-    if provider == "tempmailer":
-        cfg["email_provider"] = "tempmailer"
-        domain = str(data.get("tempmailer_domain") or cfg.get("tempmailer_domain") or "bluenode.cc").strip()
-        cfg["tempmailer_domain"] = domain
-        cfg["tempmailer_domains"] = [domain] if domain else cfg.get("tempmailer_domains") or []
-        cfg["defaultDomains"] = domain or cfg.get("defaultDomains") or ""
-        chain = ["tempmailer"]
-        if str(cfg.get("cloudflare_api_base") or "").strip():
-            chain.append("cloudflare")
-        cfg["email_providers"] = chain
-    else:
-        # custom -> cloudflare backend channel
-        api_base = str(data.get("custom_api_base") or "").strip().rstrip("/")
-        if not api_base:
-            raise ValueError("自定义模式必须填写 API 地址 cloudflare_api_base")
-        cfg["email_provider"] = "cloudflare"
-        cfg["cloudflare_api_base"] = api_base
-        cfg["cloudflare_api_key"] = str(data.get("custom_api_key") or "").strip()
-        mode = str(data.get("custom_auth_mode") or "x-admin-auth").strip().lower()
-        if mode not in ("none", "bearer", "x-api-key", "x-admin-auth", "query-key"):
-            mode = "x-admin-auth"
-        # register: x-api-key / x-admin-auth / query-key / none; anything else + key => Authorization Bearer
-        if mode == "bearer":
-            cfg["cloudflare_auth_mode"] = "auth"
-        else:
-            cfg["cloudflare_auth_mode"] = mode
-        domain = str(data.get("custom_domain") or "").strip()
-        cfg["defaultDomains"] = domain
-        cfg["cloudflare_path_accounts"] = str(
-            data.get("custom_path_accounts") or "/admin/new_address"
-        ).strip() or "/admin/new_address"
-        cfg["cloudflare_path_messages"] = str(
-            data.get("custom_path_messages") or "/api/mails"
-        ).strip() or "/api/mails"
-        cfg["cloudflare_path_token"] = str(
-            data.get("custom_path_token") or "/api/token"
-        ).strip() or "/api/token"
-        if cfg.get("email_failover"):
-            cfg["email_providers"] = ["cloudflare", "tempmailer"]
-        else:
-            cfg["email_providers"] = ["cloudflare"]
-
-    save_config(cfg)
-    return email_config_public(cfg)
+    return EmailSettings(JsonConfigStore(CONFIG_PATH)).apply(data)
 
 
 
@@ -640,7 +558,7 @@ def resolve_proxy_url() -> str:
 
     def ok(url: str) -> bool:
         u = urlparse(url if "://" in url else "http://" + url)
-        return open_port(u.hostname or "127.0.0.1", u.port or 7890)
+        return open_port(u.hostname or "127.0.0.1", u.port or 7897)
 
     if preferred and ok(preferred):
         return preferred
@@ -648,13 +566,11 @@ def resolve_proxy_url() -> str:
         url = f"http://127.0.0.1:{port}"
         if ok(url):
             return url
-    return preferred or "http://127.0.0.1:7890"
+    return preferred or "http://127.0.0.1:7897"
 
 
 def save_config(cfg: dict):
-    CONFIG_PATH.write_text(
-        json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    JsonConfigStore(CONFIG_PATH).save(cfg)
 
 
 # --------------- Clash helpers (optional external controller) ---------------
@@ -685,7 +601,7 @@ def clash_list_nodes() -> dict:
             "error": str(e),
             "nodes": [],
             "selectors": {},
-            "hint": "未检测到本机 Clash API。请在自己的 Clash 里选节点；本工具默认走 http://127.0.0.1:7890",
+            "hint": "未检测到本机 Clash API。请在自己的 Clash 里选节点；本工具默认走 http://127.0.0.1:7897",
         }
 
     leaves = []
@@ -746,8 +662,8 @@ def clash_set_node(node: str) -> Tuple[bool, str]:
         # ensure global mode so browser always uses proxy
         try:
             clash_request("PATCH", "/configs", {"mode": "global"})
-        except Exception:
-            pass
+        except (OSError, RuntimeError, urllib.error.URLError) as exc:
+            log_line(f"[Debug] 切换 Clash global 模式失败: {exc}")
         prox = clash_request("GET", "/proxies")["proxies"]
         set_count = 0
         for name, v in prox.items():
@@ -868,14 +784,7 @@ def _run_one_round(round_no: int, total: int) -> bool:
     for line in _proc.stdout:
         if _job.get("stop"):
             log_line("[!] 收到停止指令，终止当前轮")
-            try:
-                _proc.send_signal(signal.SIGINT)
-            except Exception:
-                pass
-            try:
-                _proc.kill()
-            except Exception:
-                pass
+            terminate_process_tree(_proc, log_callback=log_line)
             break
         line = line.rstrip("\n")
         if not line:
@@ -891,33 +800,12 @@ def _run_one_round(round_no: int, total: int) -> bool:
 
     try:
         _proc.wait(timeout=30)
-    except Exception:
-        try:
-            _proc.kill()
-        except Exception:
-            pass
+    except subprocess.TimeoutExpired:
+        log_line(f"[Debug] 注册子进程 pid={_proc.pid} 超时未退出，清理其进程树")
+        terminate_process_tree(_proc, log_callback=log_line)
     with _job_lock:
         _job["pid"] = None
     _proc = None
-
-    # best-effort cleanup of temp browser profiles (Windows/Linux)
-    try:
-        if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/F", "/FI", "WINDOWTITLE eq *autoPortData*", "/T"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-            )
-        else:
-            subprocess.run(
-                ["pkill", "-f", "chromium.*autoPortData"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-            )
-    except Exception:
-        pass
 
     if success and not failed:
         return True
@@ -958,9 +846,11 @@ def job_worker(count: int, node: str = "", node_mode: str = "fixed", node_list: 
         PROXY_URL = proxy_now
         os.environ["GROK_PROXY"] = proxy_now
         try:
-            cfg0 = load_config(); cfg0["proxy"] = proxy_now; save_config(cfg0)
-        except Exception:
-            pass
+            cfg0 = load_config()
+            cfg0["proxy"] = proxy_now
+            save_config(cfg0)
+        except ConfigError as exc:
+            log_line(f"[Debug] 保存自动探测代理失败: {exc}")
         log_line(f"[*] 使用外部 Clash 代理: {proxy_now}（节点请在 Clash 客户端选择）")
         log_line(f"[*] 出口探测: {clash_exit_ip()}")
 
@@ -1042,415 +932,8 @@ def stop_job() -> Tuple[bool, str]:
         _job["stop"] = True
     log_line("[!] 正在停止…")
     p = _proc
-    if p and p.poll() is None:
-        try:
-            p.send_signal(signal.SIGINT)
-        except Exception:
-            pass
-        try:
-            time.sleep(1)
-            if p.poll() is None:
-                p.kill()
-        except Exception:
-            pass
-    try:
-        if os.name == "nt":
-            # kill register child if still around
-            subprocess.run(
-                ["taskkill", "/F", "/IM", "chrome.exe", "/FI", "MEMUSAGE gt 1"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-            )
-        else:
-            subprocess.run(
-                ["pkill", "-f", "grok_register_ttk.py"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-            )
-    except Exception:
-        pass
+    terminate_process_tree(p, log_callback=log_line)
     return True, "已发送停止"
-
-
-# --------------- HTML ---------------
-LOGIN_HTML = """
-<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8"/>
-  <meta name="viewport" content="width=device-width,initial-scale=1"/>
-  <title>登录 · Grok Register</title>
-  <style>
-    :root{--bg:#0f1115;--card:#1a1f2b;--fg:#e8ecf4;--muted:#9aa6bf;--line:#2a3344}
-    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:system-ui,sans-serif;background:radial-gradient(1200px 600px at 20% -10%,#1d2a44,transparent),var(--bg);color:var(--fg)}
-    .card{width:min(420px,92vw);background:var(--card);border:1px solid var(--line);border-radius:16px;padding:28px}
-    h1{margin:0 0 8px;font-size:22px} p{margin:0 0 18px;color:var(--muted);font-size:14px}
-    input{width:100%;padding:12px 14px;border-radius:10px;border:1px solid var(--line);background:#121722;color:var(--fg)}
-    button{margin-top:14px;width:100%;padding:12px;border:0;border-radius:10px;background:linear-gradient(135deg,#4f8cff,#6ea8fe);color:#fff;font-weight:600;cursor:pointer}
-    .err{color:#ff8f8f;margin-top:10px;font-size:13px}
-  </style>
-</head>
-<body>
-<form class="card" method="post">
-  <h1>Grok Register</h1>
-  <p>账号面板 · 启动注册 · 外置 Clash 代理</p>
-  <input type="password" name="password" placeholder="面板密码" autofocus required/>
-  {% if error %}<div class="err">{{ error }}</div>{% endif %}
-  <button type="submit">进入</button>
-</form>
-</body></html>
-"""
-
-INDEX_HTML = r"""
-<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8"/>
-  <meta name="viewport" content="width=device-width,initial-scale=1"/>
-  <title>Grok Register 面板</title>
-  <style>
-    :root{
-      --bg:#0f1115;--card:#171c27;--fg:#eef2fb;--muted:#9aa6bf;--accent:#6ea8fe;
-      --ok:#3dd68c;--bad:#ff7b7b;--line:#2a3344;--chip:#222a3a;
-    }
-    *{box-sizing:border-box}
-    body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;background:radial-gradient(1000px 500px at 10% -20%,#1b2740,transparent),var(--bg);color:var(--fg)}
-    .wrap{max-width:1180px;margin:0 auto;padding:20px 14px 48px}
-    header{display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;align-items:center;margin-bottom:14px}
-    h1{margin:0;font-size:22px} .sub{color:var(--muted);font-size:12px;margin-top:4px}
-    .actions{display:flex;flex-wrap:wrap;gap:8px}
-    a.btn,button.btn{border:1px solid var(--line);background:var(--chip);color:var(--fg);padding:9px 12px;border-radius:10px;text-decoration:none;font-size:13px;cursor:pointer}
-    a.btn.primary,button.btn.primary{background:linear-gradient(135deg,#4f8cff,#6ea8fe);border-color:transparent;color:#fff;font-weight:600}
-    a.btn.ok,button.btn.ok{background:linear-gradient(135deg,#1f9d63,#3dd68c);border:0;color:#042}
-    a.btn.danger,button.btn.danger{background:#2a1717;border-color:#5a2b2b;color:#ffb4b4}
-    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:12px 0}
-    .stat{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px}
-    .stat .k{color:var(--muted);font-size:12px} .stat .v{font-size:20px;font-weight:700;margin-top:4px}
-    .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px;margin-bottom:14px}
-    .card h2{margin:0 0 12px;font-size:15px}
-    .row{display:flex;flex-wrap:wrap;gap:10px;align-items:end}
-    label{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted)}
-    input,select{background:#121722;border:1px solid var(--line);color:var(--fg);border-radius:10px;padding:10px 12px;min-width:140px;font-size:13px}
-    table{width:100%;border-collapse:collapse}
-    th,td{padding:10px 12px;border-bottom:1px solid var(--line);text-align:left;font-size:13px;vertical-align:top}
-    th{color:var(--muted);background:#121722}
-    .mono{font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all}
-    .muted{color:var(--muted)} .tag{display:inline-block;padding:2px 8px;border-radius:999px;background:#1c2536;color:var(--muted);font-size:12px}
-    #logbox{height:320px;overflow:auto;background:#0c0f16;border:1px solid var(--line);border-radius:12px;padding:12px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.45;white-space:pre-wrap}
-    .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:#666}
-    .dot.run{background:var(--ok);box-shadow:0 0 8px var(--ok)}
-    .toast{position:fixed;right:16px;bottom:16px;background:#1d2433;border:1px solid var(--line);padding:10px 14px;border-radius:10px;display:none;z-index:9}
-    @media(max-width:800px){ th:nth-child(3),td:nth-child(3){display:none} }
-  </style>
-</head>
-<body>
-<div class="wrap">
-  <header>
-    <div>
-      <h1>Grok Register · Win 本地版</h1>
-      <div class="sub">{{ base_dir }} · 代理请用本机 Clash（默认 7890）</div>
-    </div>
-    <div class="actions">
-      <a class="btn primary" href="/download/sso.txt" title="email----password----sso">下载 SSO (TXT)</a>
-      <a class="btn ok" href="/download/cpa.zip" title="真 CPA OAuth JSON（CLIProxyAPI 可用）">下载 CPA (JSON)</a>
-    </div>
-  </header>
-
-  <div class="grid">
-    <div class="stat"><div class="k">文件数</div><div class="v" id="st_files">{{ file_count }}</div></div>
-    <div class="stat"><div class="k">SSO 账号</div><div class="v" id="st_accounts">{{ account_count }}</div></div>
-    <div class="stat"><div class="k">CPA 已转换</div><div class="v" id="st_cpa_ok">{{ cpa_files }}</div></div>
-    <div class="stat"><div class="k">CPA 队列</div><div class="v" style="font-size:16px" id="st_cpa_q">0 / 0 / 0</div></div>
-    <div class="stat"><div class="k">任务状态</div><div class="v" style="font-size:16px"><span class="dot" id="st_dot"></span><span id="st_status">idle</span></div></div>
-    <div class="stat"><div class="k">注册 成功/失败</div><div class="v" style="font-size:16px"><span id="st_sf">0 / 0</span></div></div>
-  </div>
-
-  <div class="card">
-    <h2>启动注册</h2>
-    <div class="row">
-      <label>轮数
-        <input type="number" id="count" min="1" max="500" value="1"/>
-      </label>
-      <button class="btn ok" id="btn_start" onclick="startJob()">▶ 开始注册</button>
-      <button class="btn danger" id="btn_stop" onclick="stopJob()">■ 停止</button>
-      <button class="btn" onclick="backfillCpa()" title="把尚未转成 CPA 的历史 SSO 入队">补转未转换 CPA</button>
-    </div>
-    <div class="muted" style="margin-top:10px;font-size:12px" id="cpa_hint">
-      代理走本机 Clash（config.json 的 proxy，常见 7897）。节点在 Clash 里选。注册成功后自动转 CPA。
-    </div>
-  </div>
-
-  <div class="card">
-    <h2>邮箱服务</h2>
-    <div class="row">
-      <label>邮箱源
-        <select id="email_provider" onchange="onEmailProviderChange()">
-          <option value="tempmailer">Tempmailer（内置免 key）</option>
-          <option value="custom">自定义（自建临时邮 API）</option>
-        </select>
-      </label>
-      <label style="min-width:auto;flex-direction:row;align-items:center;gap:8px;padding-bottom:10px">
-        <input type="checkbox" id="email_failover" style="width:auto;min-width:0"/> 失败时自动换源
-      </label>
-      <button class="btn primary" onclick="saveEmailConfig()">保存邮箱设置</button>
-    </div>
-    <div class="row" id="email_builtin_extra" style="margin-top:8px">
-      <label id="lbl_temp_domain">Tempmailer 域名
-        <input type="text" id="tempmailer_domain" placeholder="bluenode.cc"/>
-      </label>
-    </div>
-    <div id="email_custom_box" style="display:none;margin-top:10px">
-      <div class="muted" style="font-size:12px;margin-bottom:8px;line-height:1.5">
-        自定义对接自建临时邮箱（兼容 <b>cloudflare_temp_email</b> 一类）：程序调用「创建地址」拿到邮箱+token，再轮询「收信」提取 xAI 验证码。<br/>
-        常见管理员创建路径：<code>/admin/new_address</code>，鉴权头：<code>x-admin-auth</code>。
-      </div>
-      <div class="row">
-        <label style="flex:2">API 根地址
-          <input type="text" id="custom_api_base" placeholder="https://mail.example.com"/>
-        </label>
-        <label>API Key / 管理密码
-          <input type="password" id="custom_api_key" placeholder="可选，视你的服务而定"/>
-        </label>
-      </div>
-      <div class="row" style="margin-top:8px">
-        <label>鉴权方式
-          <select id="custom_auth_mode">
-            <option value="x-admin-auth">x-admin-auth（推荐，cf-temp-email 管理）</option>
-            <option value="bearer">Authorization Bearer</option>
-            <option value="x-api-key">X-API-Key</option>
-            <option value="query-key">URL ?key=</option>
-            <option value="none">无鉴权</option>
-          </select>
-        </label>
-        <label>邮箱域名（可空则服务端默认）
-          <input type="text" id="custom_domain" placeholder="mail.example.com"/>
-        </label>
-      </div>
-      <div class="row" style="margin-top:8px">
-        <label>创建地址路径
-          <input type="text" id="custom_path_accounts" placeholder="/admin/new_address"/>
-        </label>
-        <label>收信路径
-          <input type="text" id="custom_path_messages" placeholder="/api/mails"/>
-        </label>
-        <label>Token 路径
-          <input type="text" id="custom_path_token" placeholder="/api/token"/>
-        </label>
-      </div>
-    </div>
-    <div class="muted" style="margin-top:10px;font-size:12px" id="email_hint">加载邮箱配置…</div>
-  </div>
-
-  <div class="card">
-    <h2>运行日志</h2>
-    <div id="logbox">等待任务…</div>
-  </div>
-
-  <div class="card" style="padding:0;overflow:hidden">
-    <div style="padding:14px 14px 0;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between">
-      <h2 style="margin:0">账号文件</h2>
-      <div class="actions" style="margin:0">
-        <button class="btn" type="button" onclick="toggleSelectAllFiles(true)">全选</button>
-        <button class="btn" type="button" onclick="toggleSelectAllFiles(false)">取消全选</button>
-        <button class="btn danger" type="button" onclick="deleteSelectedFiles()">删除选中</button>
-      </div>
-    </div>
-    <div class="muted" style="padding:8px 14px 0;font-size:12px">勾选已下载/不需要的 accounts_*.txt，删除后不会再出现在「下载 SSO」合并结果里。</div>
-    {% if files %}
-    <table>
-      <thead>
-        <tr>
-          <th style="width:44px"><input type="checkbox" id="chk_all_files" onclick="toggleSelectAllFiles(this.checked)" title="全选"/></th>
-          <th>文件</th><th>数量</th><th>时间</th><th>操作</th>
-        </tr>
-      </thead>
-      <tbody>
-      {% for f in files %}
-        <tr>
-          <td><input type="checkbox" class="chk-file" value="{{ f.name }}"/></td>
-          <td class="mono">{{ f.name }}</td>
-          <td><span class="tag">{{ f.count }}</span></td>
-          <td class="muted">{{ f.mtime }}</td>
-          <td>
-            <a class="btn" href="/preview/{{ f.name }}">预览</a>
-            <a class="btn primary" href="/download/{{ f.name }}">下载</a>
-          </td>
-        </tr>
-      {% endfor %}
-      </tbody>
-    </table>
-    {% else %}
-    <div style="padding:24px;color:var(--muted);text-align:center">暂无 accounts_*.txt</div>
-    {% endif %}
-  </div>
-</div>
-<div class="toast" id="toast"></div>
-<script>
-function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',2200)}
-async function api(url, opt){
-  const r = await fetch(url, Object.assign({credentials:'same-origin'}, opt||{}));
-  const j = await r.json().catch(()=>({}));
-  if(!r.ok) throw new Error(j.error||r.statusText||'request failed');
-  return j;
-}
-function onEmailProviderChange(){
-  const p=document.getElementById('email_provider').value;
-  const custom=document.getElementById('email_custom_box');
-  const builtin=document.getElementById('email_builtin_extra');
-  if(p==='custom'){
-    custom.style.display='block';
-    builtin.style.display='none';
-  }else{
-    custom.style.display='none';
-    builtin.style.display='flex';
-  }
-}
-async function loadEmailConfig(){
-  try{
-    const j=await api('/api/config/email');
-    const e=j.email||{};
-    let prov=e.provider||'tempmailer';
-    if(prov==='inboxkitten') prov='tempmailer';
-    document.getElementById('email_provider').value=prov;
-    document.getElementById('email_failover').checked=!!e.email_failover;
-    document.getElementById('tempmailer_domain').value=e.tempmailer_domain||'';
-    document.getElementById('custom_api_base').value=e.custom_api_base||'';
-    document.getElementById('custom_api_key').value=e.custom_api_key||'';
-    document.getElementById('custom_auth_mode').value=e.custom_auth_mode||'x-admin-auth';
-    document.getElementById('custom_domain').value=e.custom_domain||'';
-    document.getElementById('custom_path_accounts').value=e.custom_path_accounts||'/admin/new_address';
-    document.getElementById('custom_path_messages').value=e.custom_path_messages||'/api/mails';
-    document.getElementById('custom_path_token').value=e.custom_path_token||'/api/token';
-    document.getElementById('email_hint').textContent=e.hint||'';
-    onEmailProviderChange();
-  }catch(err){
-    document.getElementById('email_hint').textContent='加载邮箱配置失败: '+err.message;
-  }
-}
-async function saveEmailConfig(){
-  const body={
-    provider: document.getElementById('email_provider').value,
-    email_failover: document.getElementById('email_failover').checked,
-    tempmailer_domain: document.getElementById('tempmailer_domain').value.trim(),
-    custom_api_base: document.getElementById('custom_api_base').value.trim(),
-    custom_api_key: document.getElementById('custom_api_key').value,
-    custom_auth_mode: document.getElementById('custom_auth_mode').value,
-    custom_domain: document.getElementById('custom_domain').value.trim(),
-    custom_path_accounts: document.getElementById('custom_path_accounts').value.trim(),
-    custom_path_messages: document.getElementById('custom_path_messages').value.trim(),
-    custom_path_token: document.getElementById('custom_path_token').value.trim(),
-  };
-  try{
-    const j=await api('/api/config/email',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-    toast(j.message||'邮箱设置已保存');
-    if(j.email){
-      document.getElementById('email_hint').textContent='已保存 · 当前: '+(j.email.provider||'')+(j.email.custom_api_base?(' · '+j.email.custom_api_base):'');
-    }
-  }catch(e){toast('保存失败: '+e.message)}
-}
-function toggleSelectAllFiles(on){
-  const boxes=document.querySelectorAll('.chk-file');
-  boxes.forEach(b=>{ b.checked=!!on; });
-  const all=document.getElementById('chk_all_files');
-  if(all) all.checked=!!on;
-}
-async function deleteSelectedFiles(){
-  const files=[...document.querySelectorAll('.chk-file:checked')].map(b=>b.value);
-  if(!files.length){
-    toast('请先勾选要删除的账号文件');
-    return;
-  }
-  if(!confirm('确认删除选中的 '+files.length+' 个账号文件？\n删除后无法恢复，下载 SSO 时也不会再包含它们。')){
-    return;
-  }
-  try{
-    const j=await api('/api/accounts/delete',{
-      method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({files})
-    });
-    toast(j.message||('已删除 '+((j.deleted||[]).length)+' 个文件'));
-    setTimeout(()=>location.reload(), 500);
-  }catch(e){toast('删除失败: '+e.message)}
-}
-async function startJob(){
-  const count=parseInt(document.getElementById('count').value||'1',10);
-  try{
-    // auto-save email settings before start
-    try{ await saveEmailConfig(); }catch(e){}
-    const j=await api('/api/job/start',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({count})});
-    toast(j.message||'已启动');
-    poll();
-  }catch(e){toast('启动失败: '+e.message)}
-}
-async function stopJob(){
-  try{
-    const j=await api('/api/job/stop',{method:'POST'});
-    toast(j.message||'已停止');
-  }catch(e){toast('停止失败: '+e.message)}
-}
-async function backfillCpa(){
-  try{
-    const j=await api('/api/cpa/backfill',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({limit:200})});
-    toast(j.message||('已入队 '+j.queued));
-    poll();
-  }catch(e){toast('补转失败: '+e.message)}
-}
-let lastLogLen=0;
-async function poll(){
-  try{
-    const j=await api('/api/job/status');
-    const st=j.job||{};
-    const cpa=j.cpa||{};
-    document.getElementById('st_status').textContent=st.status||'idle';
-    document.getElementById('st_dot').className='dot'+(st.running?' run':'');
-    document.getElementById('st_sf').textContent=`${st.success||0} / ${st.fail||0}`;
-    document.getElementById('btn_start').disabled=!!st.running;
-    if(document.getElementById('st_cpa_ok')){
-      document.getElementById('st_cpa_ok').textContent=String(cpa.files||0);
-    }
-    if(document.getElementById('st_cpa_q')){
-      document.getElementById('st_cpa_q').textContent=
-        `${cpa.pending||0}待 / ${cpa.ok||0}成 / ${cpa.fail||0}败`;
-    }
-    if(document.getElementById('cpa_hint')){
-      const core = cpa.core_ok ? 'core就绪' : ('core失败: '+(cpa.core_error||''));
-      const last = cpa.last_ok_email ? (' · 最近OK: '+cpa.last_ok_email) : '';
-      const err = cpa.last_error ? (' · 最近错: '+cpa.last_error) : '';
-      document.getElementById('cpa_hint').textContent =
-        `代理走本机 Clash · 自动CPA: ${cpa.enabled?'开':'关'} · ${core} · 文件 ${cpa.files||0}${last}${err}`;
-    }
-    const box=document.getElementById('logbox');
-    const logs=j.logs||[];
-    if(logs.length!==lastLogLen){
-      box.textContent=logs.join('\n');
-      box.scrollTop=box.scrollHeight;
-      lastLogLen=logs.length;
-    }
-  }catch(e){}
-}
-loadEmailConfig();
-poll();
-setInterval(poll, 2000);
-</script>
-</body></html>
-"""
-
-PREVIEW_HTML = """
-<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>预览 {{ name }}</title>
-<style>body{margin:0;font-family:system-ui;background:#0f1115;color:#eef2fb}.wrap{max-width:1000px;margin:0 auto;padding:20px}
-a{color:#6ea8fe}pre{background:#171c27;border:1px solid #2a3344;border-radius:12px;padding:16px;overflow:auto;white-space:pre-wrap;word-break:break-all}</style>
-</head><body><div class="wrap">
-<p><a href="/">← 返回</a> · <a href="/download/{{ name }}">下载</a></p>
-<h1 style="font-size:18px">{{ name }}</h1>
-<pre>{{ content }}</pre>
-</div></body></html>
-"""
 
 
 # --------------- routes ---------------
@@ -1461,7 +944,7 @@ def login():
         return redirect(url_for("index"))
     if session.get("ok"):
         return redirect(url_for("index"))
-    return render_template_string(LOGIN_HTML, error=None)
+    return render_template("login.html", error=None)
 
 
 @app.post("/login")
@@ -1470,8 +953,11 @@ def login_post():
         return redirect(url_for("index"))
     if request.form.get("password") == PANEL_PASSWORD:
         session["ok"] = True
-        return redirect(request.args.get("next") or url_for("index"))
-    return render_template_string(LOGIN_HTML, error="密码错误"), 401
+        target = str(request.args.get("next") or "")
+        if not target.startswith("/") or target.startswith("//"):
+            target = url_for("index")
+        return redirect(target)
+    return render_template("login.html", error="密码错误"), 401
 
 
 @app.get("/logout")
@@ -1501,25 +987,19 @@ def index():
                 ),
             }
         )
-    return render_template_string(
-        INDEX_HTML,
+    return render_template(
+        "index.html",
         base_dir=str(BASE_DIR),
         files=files_meta,
         file_count=len(files_meta),
         account_count=total,
         cpa_files=len(list_cpa_files()),
+        csrf_token=csrf_token(),
+        panel_auth=PANEL_AUTH,
     )
 
 
-def safe_name(name: str) -> Optional[Path]:
-    if not name or "/" in name or "\\" in name or ".." in name:
-        return None
-    if not re.fullmatch(r"accounts_[\w.-]+\.txt", name):
-        return None
-    path = (BASE_DIR / name).resolve()
-    if path.parent != BASE_DIR or not path.exists():
-        return None
-    return path
+safe_name = _account_store.resolve_file
 
 
 @app.get("/preview/<name>")
@@ -1530,8 +1010,8 @@ def preview_file(name: str):
     path = safe_name(name)
     if not path:
         return "文件不存在", 404
-    return render_template_string(
-        PREVIEW_HTML,
+    return render_template(
+        "preview.html",
         name=path.name,
         content=path.read_text(encoding="utf-8", errors="replace"),
     )
@@ -1665,8 +1145,8 @@ def download_cpa_zip():
         if CPA_FAILED_PATH.exists():
             try:
                 zf.write(CPA_FAILED_PATH, arcname="failed.jsonl")
-            except Exception:
-                pass
+            except OSError as exc:
+                log_line(f"[Debug] 打包 CPA 失败日志失败: {exc}")
         if not files:
             zf.writestr(
                 "EMPTY.txt",
@@ -1870,7 +1350,6 @@ def health():
     return jsonify(
         {
             "ok": True,
-            "base_dir": str(BASE_DIR),
             "files": len(list_account_files()),
             "running": bool(_job.get("running")),
             "cpa": cpa_stats(),
@@ -1878,11 +1357,19 @@ def health():
     )
 
 
-# start background CPA worker when module loads (systemd imports/runs this file)
-start_cpa_worker()
+@app.before_request
+def ensure_background_services():
+    start_cpa_worker()
+
+
+def validate_panel_bind() -> None:
+    loopback_hosts = {"127.0.0.1", "localhost", "::1"}
+    if HOST.strip().lower() not in loopback_hosts and not PANEL_AUTH:
+        raise RuntimeError("拒绝在非本机地址关闭鉴权；请设置 PANEL_AUTH=1")
 
 
 if __name__ == "__main__":
-    print(f"Grok Register Panel -> http://0.0.0.0:{PORT}")
+    validate_panel_bind()
+    print(f"Grok Register Panel -> http://{HOST}:{PORT}")
     print(f"CPA auto-convert dir -> {CPA_DIR} core={_CPA_CORE_OK}")
     app.run(host=HOST, port=PORT, debug=False, threaded=True)

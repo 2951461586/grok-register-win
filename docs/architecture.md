@@ -1,0 +1,44 @@
+# Architecture
+
+## Runtime Flow
+
+```text
+start.bat
+  -> launcher.py
+  -> panel/app.py
+  -> grok_register_ttk.py cli
+  -> RegistrationRunner
+  -> browser and mailbox adapters
+  -> accounts_*.txt
+  -> CPA conversion queue
+  -> data/cpa/xai-*.json
+```
+
+## Module Ownership
+
+| Module | Owns | Does not own |
+| --- | --- | --- |
+| `launcher.py` | Environment bootstrap, proxy-port detection, panel process | Registration behavior |
+| `panel/app.py` | Flask routes, job state, CPA queue | Account parsing, email-setting rules, process-tree implementation |
+| `panel/account_store.py` | Account file discovery, parsing, deduplication, safe path resolution | HTTP routes |
+| `panel/email_settings.py` | Public email settings and validated config updates | JSON persistence details |
+| `lib/config_store.py` | JSON parsing and atomic configuration writes | Configuration policy |
+| `lib/process_control.py` | Scoped termination of a panel job and its descendants | Global process cleanup |
+| `lib/browser_proxy.py` | Proxy parsing, authenticated proxy bridge, Chromium proxy options | Registration page flow |
+| `lib/registration_runner.py` | Shared GUI/CLI retries, counters, persistence order, browser lifecycle | Browser selectors and provider protocol details |
+| `grok_register_ttk.py` | Browser page flow, mailbox adapters, GUI and CLI adapters | Duplicated orchestration |
+| `lib/sso2cpa_core.py` | Web SSO to CPA OAuth conversion | Registration job control |
+
+## Safety Boundaries
+
+- `terminate_process_tree()` starts from the exact `Popen.pid` created by the panel and walks only its descendants with `psutil`.
+- Configuration writes use a temporary file followed by `os.replace`; readers either receive a complete JSON object or a contextual `ConfigError`.
+- The panel never returns configured email secrets. Manual diagnostics redact credential-bearing keys and response text.
+- Background CPA conversion starts lazily on the first panel request and is guarded against duplicate worker threads.
+
+## Extension Rules
+
+- Add mailbox implementations behind the existing mailbox-provider seam. Do not add provider-specific retries to GUI or CLI code.
+- Add registration orchestration behavior to `RegistrationRunner`; keep GUI and CLI as thin adapters.
+- Add panel filesystem behavior to `AccountStore`, not directly to route functions.
+- Best-effort browser operations may catch broad external-library failures, but they must write context to `data/logs/runtime.log` rather than silently discard errors.

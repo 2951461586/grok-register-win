@@ -8,6 +8,8 @@ data/cpa/*
 !data/logs/.gitkeep
 !data/cpa/.gitkeep
 accounts_*.txt
+mail_credentials.txt
+data/.panel_secret
 *.zip
 .DS_Store
 Thumbs.db

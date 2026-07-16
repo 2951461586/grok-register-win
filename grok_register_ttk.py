@@ -34,8 +34,27 @@ from DrissionPage import Chromium, ChromiumOptions
 from DrissionPage.errors import PageDisconnectedError
 from curl_cffi import requests
 
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+LIB_DIR = os.path.join(ROOT_DIR, "lib")
+if LIB_DIR not in sys.path:
+    sys.path.insert(0, LIB_DIR)
+from local_worker_mail import LocalWorkerMailbox
+from browser_proxy import (
+    apply_browser_proxy_option,
+    is_proxy_connection_error as browser_proxy_connection_error,
+    page_has_proxy_error,
+    prepare_browser_proxy as build_browser_proxy,
+)
+from config_store import ConfigError, JsonConfigStore
+from registration_runner import RegistrationActions, RegistrationRunner, RegistrationSummary
+from runtime_log import get_runtime_logger
 
-CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+
+CONFIG_FILE = os.path.join(ROOT_DIR, "config.json")
+CONFIG_STORE = JsonConfigStore(CONFIG_FILE)
+RUNTIME_LOGGER = get_runtime_logger(
+    "grok-register", os.path.join(ROOT_DIR, "data", "logs", "runtime.log")
+)
 MEMORY_CLEANUP_INTERVAL = 5
 
 UI_BG = "#242424"
@@ -55,6 +74,9 @@ DEFAULT_CONFIG = {
     "cloudflare_path_accounts": "/api/new_address",
     "cloudflare_path_token": "/api/token",
     "cloudflare_path_messages": "/api/mails",
+    "local_worker_api_base": "",
+    "local_worker_admin_token": "",
+    "local_worker_domain": "",
     "tempmailer_api_base": "https://tempmailer.cc/api",
     "tempmailer_domain": "",
     "tempmailer_domains": [],
@@ -62,7 +84,7 @@ DEFAULT_CONFIG = {
     # 邮箱故障自动切换：按 email_providers 顺序轮换（只使用已配置可用的源）
     # 注意：inboxkitten.com 已被 xAI 拒绝，不再作为内置/默认源
     "email_failover": True,
-    "email_providers": ["tempmailer", "duckmail", "yyds", "cloudflare"],
+    "email_providers": ["tempmailer", "local_worker", "duckmail", "yyds", "cloudflare"],
     "proxy": "http://127.0.0.1:7890",
     # 代理失败时是否回退直连（本地版默认关闭，避免直连拿不到 grok SSO）
     "allow_proxy_fallback": False,
@@ -93,22 +115,19 @@ class AccountRetryNeeded(Exception):
 
 def load_config():
     global config
-    if os.path.exists(CONFIG_FILE):
-        try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-            config = {**DEFAULT_CONFIG, **loaded}
-        except Exception:
-            config = DEFAULT_CONFIG.copy()
+    try:
+        config = CONFIG_STORE.load(DEFAULT_CONFIG)
+    except ConfigError as exc:
+        print(f"[!] 配置读取失败，使用默认配置: {exc}")
+        config = DEFAULT_CONFIG.copy()
     return config
 
 
 def save_config():
     try:
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=4, ensure_ascii=False)
-    except Exception as e:
-        print(f"保存配置失败: {e}")
+        CONFIG_STORE.save(config)
+    except ConfigError as exc:
+        print(f"保存配置失败: {exc}")
 
 
 def ensure_stable_python_runtime():
@@ -167,229 +186,8 @@ def get_proxies():
     return {}
 
 
-def _parse_proxy_url(proxy):
-    raw = str(proxy or "").strip()
-    if not raw:
-        return None
-    if "://" not in raw:
-        raw = "http://" + raw
-    try:
-        return urllib.parse.urlsplit(raw)
-    except Exception:
-        return None
-
-
-def _safe_proxy_port(parsed):
-    try:
-        return parsed.port
-    except Exception:
-        return None
-
-
-def _proxy_has_auth(proxy):
-    parsed = _parse_proxy_url(proxy)
-    return bool(parsed and parsed.hostname and (parsed.username is not None or parsed.password is not None))
-
-
-def _strip_proxy_auth(proxy):
-    raw = str(proxy or "").strip()
-    parsed = _parse_proxy_url(raw)
-    if not parsed or not parsed.hostname:
-        return raw
-    host = parsed.hostname
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    port = _safe_proxy_port(parsed)
-    netloc = f"{host}:{port}" if port else host
-    stripped = urllib.parse.urlunsplit((parsed.scheme or "http", netloc, parsed.path, parsed.query, parsed.fragment))
-    if "://" not in raw:
-        return stripped.split("://", 1)[1]
-    return stripped
-
-
-def _proxy_endpoint_terms(proxy=None):
-    parsed = _parse_proxy_url(proxy or get_configured_proxy())
-    if not parsed or not parsed.hostname:
-        return []
-    terms = [parsed.hostname]
-    port = _safe_proxy_port(parsed)
-    if port:
-        terms.append(f"{parsed.hostname}:{port}")
-        terms.append(f"port {port}")
-    return [x.lower() for x in terms if x]
-
-
 def is_proxy_connection_error(exc):
-    if not get_configured_proxy():
-        return False
-    err = str(exc or "").lower()
-    if not err:
-        return False
-    if any(x in err for x in ("proxy", "tunnel", "socks")):
-        return True
-    connect_markers = (
-        "could not connect",
-        "failed to connect",
-        "connection refused",
-        "connection reset",
-        "connect error",
-        "timed out",
-        "timeout",
-    )
-    if any(x in err for x in connect_markers):
-        terms = _proxy_endpoint_terms()
-        if not terms or any(t in err for t in terms):
-            return True
-    return False
-
-
-def page_has_proxy_error(page_obj):
-    try:
-        url = str(getattr(page_obj, "url", "") or "")
-        title = str(page_obj.run_js("return document.title || ''") or "")
-        body = str(page_obj.run_js("return document.body ? document.body.innerText.slice(0, 2000) : ''") or "")
-    except Exception:
-        return False
-    text = f"{url}\n{title}\n{body}".lower()
-    return any(
-        marker in text
-        for marker in (
-            "err_proxy",
-            "proxy connection failed",
-            "proxy server",
-            "proxy authentication",
-            "tunnel connection failed",
-            "无法连接到代理服务器",
-            "代理服务器",
-        )
-    )
-
-
-class _ReusableThreadingTCPServer(socketserver.ThreadingTCPServer):
-    allow_reuse_address = True
-    daemon_threads = True
-
-
-def _proxy_recv_until_headers(sock, timeout=20, limit=65536):
-    sock.settimeout(timeout)
-    data = b""
-    while b"\r\n\r\n" not in data and len(data) < limit:
-        chunk = sock.recv(4096)
-        if not chunk:
-            break
-        data += chunk
-    return data
-
-
-def _proxy_relay(left, right, timeout=60):
-    left.settimeout(timeout)
-    right.settimeout(timeout)
-    sockets = [left, right]
-    while True:
-        readable, _, _ = select.select(sockets, [], [], timeout)
-        if not readable:
-            return
-        for sock in readable:
-            data = sock.recv(65536)
-            if not data:
-                return
-            peer = right if sock is left else left
-            peer.sendall(data)
-
-
-class _LocalAuthProxyBridgeHandler(socketserver.BaseRequestHandler):
-    def handle(self):
-        bridge = self.server.bridge
-        upstream = None
-        try:
-            initial = _proxy_recv_until_headers(self.request, timeout=bridge.timeout)
-            if not initial:
-                return
-            first_line = initial.split(b"\r\n", 1)[0].decode("latin1", "ignore")
-            if first_line.upper().startswith("CONNECT "):
-                target = first_line.split()[1]
-                upstream = bridge.open_upstream()
-                req = [f"CONNECT {target} HTTP/1.1", f"Host: {target}"]
-                if bridge.auth_header:
-                    req.append(f"Proxy-Authorization: Basic {bridge.auth_header}")
-                upstream.sendall(("\r\n".join(req) + "\r\n\r\n").encode("latin1"))
-                response = _proxy_recv_until_headers(upstream, timeout=bridge.timeout)
-                if response:
-                    self.request.sendall(response)
-                status = response.split(b"\r\n", 1)[0]
-                if b" 200 " not in status:
-                    return
-                _proxy_relay(self.request, upstream, timeout=bridge.relay_timeout)
-            else:
-                upstream = bridge.open_upstream()
-                upstream.sendall(bridge.inject_proxy_auth(initial))
-                _proxy_relay(self.request, upstream, timeout=bridge.relay_timeout)
-        except Exception:
-            return
-        finally:
-            if upstream is not None:
-                try:
-                    upstream.close()
-                except Exception:
-                    pass
-
-
-class LocalAuthProxyBridge:
-    def __init__(self, proxy_url):
-        parsed = _parse_proxy_url(proxy_url)
-        if not parsed or not parsed.hostname:
-            raise ValueError("认证代理地址格式无效")
-        if (parsed.scheme or "http").lower() not in ("http", "https"):
-            raise ValueError("Chromium 本地认证代理桥仅支持 http/https 上游代理")
-        self.upstream_scheme = (parsed.scheme or "http").lower()
-        self.upstream_host = parsed.hostname
-        self.upstream_port = _safe_proxy_port(parsed) or (443 if self.upstream_scheme == "https" else 80)
-        username = urllib.parse.unquote(parsed.username or "")
-        password = urllib.parse.unquote(parsed.password or "")
-        raw_auth = f"{username}:{password}".encode("utf-8")
-        self.auth_header = base64.b64encode(raw_auth).decode("ascii") if (username or password) else ""
-        self.timeout = 20
-        self.relay_timeout = 90
-        self.server = None
-        self.thread = None
-        self.local_proxy = ""
-
-    def open_upstream(self):
-        sock = socket.create_connection((self.upstream_host, self.upstream_port), timeout=self.timeout)
-        if self.upstream_scheme == "https":
-            context = ssl.create_default_context()
-            sock = context.wrap_socket(sock, server_hostname=self.upstream_host)
-        sock.settimeout(self.timeout)
-        return sock
-
-    def inject_proxy_auth(self, data):
-        if not self.auth_header or b"\r\n\r\n" not in data:
-            return data
-        if b"\r\nproxy-authorization:" in data.lower():
-            return data
-        head, body = data.split(b"\r\n\r\n", 1)
-        auth_line = f"Proxy-Authorization: Basic {self.auth_header}".encode("latin1")
-        return head + b"\r\n" + auth_line + b"\r\n\r\n" + body
-
-    def start(self):
-        self.server = _ReusableThreadingTCPServer(("127.0.0.1", 0), _LocalAuthProxyBridgeHandler)
-        self.server.bridge = self
-        port = self.server.server_address[1]
-        self.local_proxy = f"http://127.0.0.1:{port}"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        return self.local_proxy
-
-    def stop(self):
-        if self.server is not None:
-            try:
-                self.server.shutdown()
-                self.server.server_close()
-            except Exception:
-                pass
-        self.server = None
-        self.thread = None
-        self.local_proxy = ""
+    return browser_proxy_connection_error(exc, get_configured_proxy())
 
 
 def stop_browser_proxy_bridge():
@@ -397,29 +195,15 @@ def stop_browser_proxy_bridge():
     if browser_proxy_bridge is not None:
         try:
             browser_proxy_bridge.stop()
-        except Exception:
-            pass
+        except (OSError, RuntimeError) as exc:
+            print(f"[Debug] 关闭浏览器认证代理桥失败: {exc}")
     browser_proxy_bridge = None
 
 
 def prepare_browser_proxy(use_proxy=True, log_callback=None):
-    proxy = get_configured_proxy()
-    if not use_proxy or not proxy:
-        return "", None
-    if _proxy_has_auth(proxy):
-        parsed = _parse_proxy_url(proxy)
-        scheme = (parsed.scheme or "http").lower() if parsed else ""
-        if scheme in ("http", "https"):
-            bridge = LocalAuthProxyBridge(proxy)
-            browser_proxy = bridge.start()
-            if log_callback:
-                log_callback(f"[*] 已为 Chromium 启动本地认证代理桥: {browser_proxy}")
-            return browser_proxy, bridge
-        stripped = _strip_proxy_auth(proxy)
-        if log_callback:
-            log_callback("[!] Chromium 暂不直接支持该认证代理协议，已使用去认证代理地址，失败将回退直连")
-        return stripped, None
-    return proxy, None
+    return build_browser_proxy(
+        get_configured_proxy(), use_proxy=use_proxy, log_callback=log_callback
+    )
 
 
 def get_duckmail_api_key():
@@ -428,6 +212,28 @@ def get_duckmail_api_key():
 
 def get_cloudflare_api_base():
     return str(config.get("cloudflare_api_base", "") or "").rstrip("/")
+
+
+def get_local_worker_api_base():
+    return str(config.get("local_worker_api_base", "") or "").strip().rstrip("/")
+
+
+def get_local_worker_admin_token():
+    return str(config.get("local_worker_admin_token", "") or "").strip()
+
+
+def get_local_worker_domain():
+    return str(config.get("local_worker_domain", "") or "").strip()
+
+
+def local_worker_client():
+    return LocalWorkerMailbox(
+        api_base=get_local_worker_api_base(),
+        admin_token=get_local_worker_admin_token(),
+        domain=get_local_worker_domain(),
+        http_get=http_get,
+        http_post=http_post,
+    )
 
 
 def get_cloudflare_api_key():
@@ -720,23 +526,6 @@ def add_token_to_grok2api_pools(raw_token, email="", log_callback=None):
                 log_callback(f"[Debug] 写入 grok2api 远端池失败: {exc}")
 
 
-def apply_browser_proxy_option(options, proxy):
-    if not proxy:
-        return
-    if hasattr(options, "set_proxy"):
-        try:
-            options.set_proxy(proxy)
-            return
-        except Exception:
-            pass
-    if not hasattr(options, "set_argument"):
-        raise AttributeError("当前 DrissionPage ChromiumOptions 不支持设置浏览器代理")
-    try:
-        options.set_argument(f"--proxy-server={proxy}")
-    except TypeError:
-        options.set_argument("--proxy-server", proxy)
-
-
 def create_browser_options(browser_proxy=""):
     options = ChromiumOptions()
     options.auto_port()
@@ -752,14 +541,14 @@ def create_browser_options(browser_proxy=""):
         if _browser_path and os.path.exists(_browser_path):
             try:
                 options.set_browser_path(_browser_path)
-            except Exception:
-                pass
+            except (AttributeError, OSError, TypeError, ValueError) as exc:
+                RUNTIME_LOGGER.debug("设置浏览器路径失败: %s", exc, exc_info=True)
             break
     for _arg in ("--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"):
         try:
             options.set_argument(_arg)
-        except Exception:
-            pass
+        except (AttributeError, TypeError, ValueError) as exc:
+            RUNTIME_LOGGER.debug("设置 Chromium 参数 %s 失败: %s", _arg, exc, exc_info=True)
     apply_browser_proxy_option(options, browser_proxy)
     if os.path.exists(EXTENSION_PATH):
         options.add_extension(EXTENSION_PATH)
@@ -1193,8 +982,8 @@ def tempmailer_prewarm(session_id):
     base = get_tempmailer_api_base()
     try:
         http_get(f"{base}/prewarm", headers=tempmailer_headers(session_id, content_type=False), timeout=15)
-    except Exception:
-        pass
+    except Exception as exc:
+        RUNTIME_LOGGER.debug("Tempmailer prewarm 失败: %s", exc, exc_info=True)
 
 
 def get_tempmailer_domains():
@@ -1413,6 +1202,82 @@ def tempmailer_get_oai_code(
 # ===== end tempmailer =====
 
 
+def local_worker_get_email_and_token():
+    address = local_worker_client().create_address()
+    # The worker uses one configured admin token; keep it out of runtime logs.
+    return address, "local-worker-session"
+
+
+def local_worker_get_oai_code(
+    _dev_token,
+    email,
+    timeout=180,
+    poll_interval=3,
+    log_callback=None,
+    cancel_callback=None,
+    resend_callback=None,
+):
+    client = local_worker_client()
+    deadline = time.time() + timeout
+    seen_attempts = {}
+    next_resend_at = time.time() + 35
+    while time.time() < deadline:
+        raise_if_cancelled(cancel_callback)
+        if resend_callback and time.time() >= next_resend_at:
+            try:
+                resend_callback()
+                if log_callback:
+                    log_callback("[*] 已触发重新发送验证码")
+            except Exception as exc:
+                if log_callback:
+                    log_callback(f"[Debug] 触发重发验证码失败: {exc}")
+            next_resend_at = time.time() + 35
+        try:
+            messages = client.list_messages(email)
+        except Exception as exc:
+            if log_callback:
+                log_callback(f"[Debug] 本地域名邮箱拉取失败: {exc}")
+            sleep_with_cancel(poll_interval, cancel_callback)
+            continue
+        if log_callback:
+            log_callback(f"[Debug] 本地域名邮箱本轮邮件数量: {len(messages)}")
+        for message in messages:
+            message_id = message.get("id") or message.get("message_id")
+            if not message_id:
+                continue
+            attempts = int(seen_attempts.get(str(message_id), 0))
+            if attempts >= 5:
+                continue
+            seen_attempts[str(message_id)] = attempts + 1
+            subject = str(message.get("subject") or "")
+            parts = [subject]
+            for field in ("bodyPreview", "body", "raw_text", "text", "content"):
+                value = message.get(field)
+                if isinstance(value, str) and value.strip():
+                    parts.append(value)
+            extracted = message.get("extracted_json")
+            if extracted:
+                parts.append(json.dumps(extracted, ensure_ascii=False) if not isinstance(extracted, str) else extracted)
+            try:
+                detail = client.get_message(str(message_id), email)
+                for field in ("body", "raw_text", "bodyPreview", "text", "content"):
+                    value = detail.get(field)
+                    if isinstance(value, str) and value.strip():
+                        parts.append(value)
+                if not subject:
+                    subject = str(detail.get("subject") or "")
+            except Exception as exc:
+                if log_callback:
+                    log_callback(f"[Debug] 本地域名邮箱详情读取失败: {exc}")
+            code = extract_verification_code("\n".join(parts), subject)
+            if code:
+                if log_callback:
+                    log_callback(f"[*] 本地域名邮箱提取到验证码: {code}")
+                return code
+        sleep_with_cancel(poll_interval, cancel_callback)
+    raise Exception(f"本地域名邮箱在 {timeout}s 内未收到验证码邮件")
+
+
 def get_email_provider():
     p = str(config.get("email_provider") or "tempmailer").strip().lower()
     # inboxkitten.com 域名已被 xAI 拒绝，强制改用 tempmailer
@@ -1429,6 +1294,8 @@ def email_provider_ready(provider: str) -> bool:
         return False
     if p == "tempmailer":
         return bool(get_tempmailer_api_base())
+    if p == "local_worker":
+        return bool(get_local_worker_api_base() and get_local_worker_domain())
     if p == "duckmail":
         return bool(str(config.get("duckmail_api_key") or "").strip())
     if p == "yyds":
@@ -1510,6 +1377,8 @@ def is_mail_related_error(exc) -> bool:
         "邮箱",
         "邮件",
         "tempmailer",
+        "本地域名邮箱",
+        "local_worker",
         "inboxkitten",
         "duckmail",
         "yyds",
@@ -1536,6 +1405,8 @@ def _get_email_and_token_once(provider, api_key=None):
         )
     if provider == "tempmailer":
         return tempmailer_get_email_and_token()
+    if provider == "local_worker":
+        return local_worker_get_email_and_token()
     if provider == "yyds":
         return yyds_get_email_and_token(api_key=api_key, jwt=get_yyds_jwt())
     if provider == "cloudflare":
@@ -1625,6 +1496,16 @@ def get_oai_code(
         provider = "tempmailer"
     if provider == "tempmailer":
         return tempmailer_get_oai_code(
+            dev_token,
+            email,
+            timeout=timeout,
+            poll_interval=poll_interval,
+            log_callback=log_callback,
+            cancel_callback=cancel_callback,
+            resend_callback=resend_callback,
+        )
+    if provider == "local_worker":
+        return local_worker_get_oai_code(
             dev_token,
             email,
             timeout=timeout,
@@ -2082,8 +1963,8 @@ def setup_light_theme(root):
         style.configure("TEntry", fieldbackground=UI_ENTRY_BG, foreground=UI_FG)
         style.configure("TCombobox", fieldbackground=UI_ENTRY_BG, foreground=UI_FG)
         style.configure("TSpinbox", fieldbackground=UI_ENTRY_BG, foreground=UI_FG)
-    except Exception:
-        pass
+    except (AttributeError, RuntimeError, TypeError) as exc:
+        RUNTIME_LOGGER.debug("Tk 主题扩展配置失败: %s", exc, exc_info=True)
 
 
 def tk_label(parent, text="", **kwargs):
@@ -2181,16 +2062,16 @@ def start_browser(log_callback=None, use_proxy=True):
             if bridge is not None:
                 try:
                     bridge.stop()
-                except Exception:
-                    pass
+                except (OSError, RuntimeError) as stop_exc:
+                    RUNTIME_LOGGER.debug("启动失败后关闭代理桥失败: %s", stop_exc, exc_info=True)
             if log_callback:
                 mode = "代理" if proxy_enabled else "直连"
                 log_callback(f"[Debug] 浏览器{mode}启动失败(第{attempt}/4次): {exc}")
             try:
                 if browser is not None:
                     browser.quit(del_data=True)
-            except Exception:
-                pass
+            except (AttributeError, OSError, RuntimeError) as quit_exc:
+                RUNTIME_LOGGER.debug("启动失败后关闭浏览器失败: %s", quit_exc, exc_info=True)
             browser = None
             page = None
             browser_proxy_bridge = None
@@ -2204,8 +2085,8 @@ def stop_browser():
     if browser is not None:
         try:
             browser.quit(del_data=True)
-        except Exception:
-            pass
+        except (AttributeError, OSError, RuntimeError) as exc:
+            RUNTIME_LOGGER.debug("关闭浏览器失败: %s", exc, exc_info=True)
     stop_browser_proxy_bridge()
     browser = None
     page = None
@@ -2381,6 +2262,93 @@ return !!(givenInput && familyInput && passwordInput);
         return False
 
 
+def wait_for_email_submission_result(
+    timeout=18,
+    log_callback=None,
+    cancel_callback=None,
+):
+    """Confirm that xAI accepted the email before polling the mailbox."""
+    deadline = time.time() + timeout
+    last_snapshot = {}
+    last_log_at = 0.0
+    while time.time() < deadline:
+        raise_if_cancelled(cancel_callback)
+        snapshot = page.run_js(
+            r"""
+function isVisible(node) {
+    if (!node) return false;
+    const style = window.getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const rect = node.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+}
+function textOf(node) {
+    return (node.innerText || node.textContent || node.getAttribute('aria-label') || '')
+        .replace(/\s+/g, ' ').trim();
+}
+const visibleInputs = Array.from(document.querySelectorAll('input')).filter((node) =>
+    isVisible(node) && !node.disabled && !node.readOnly
+);
+const aggregateOtp = visibleInputs.find((node) => {
+    const name = `${node.name || ''} ${node.id || ''} ${node.getAttribute('data-testid') || ''}`.toLowerCase();
+    const autocomplete = String(node.autocomplete || '').toLowerCase();
+    const inputmode = String(node.inputMode || '').toLowerCase();
+    return node.getAttribute('data-input-otp') === 'true' || autocomplete === 'one-time-code' ||
+        name.includes('code') || name.includes('otp') || inputmode === 'numeric';
+});
+const otpBoxes = visibleInputs.filter((node) => Number(node.maxLength || 0) === 1);
+if (aggregateOtp || otpBoxes.length >= 4) {
+    return { state: 'verification', url: location.href };
+}
+const profile = {
+    given: document.querySelector('input[data-testid="givenName"], input[name="givenName"], input[autocomplete="given-name"]'),
+    family: document.querySelector('input[data-testid="familyName"], input[name="familyName"], input[autocomplete="family-name"]'),
+    password: document.querySelector('input[data-testid="password"], input[name="password"], input[type="password"]'),
+};
+if (isVisible(profile.given) && isVisible(profile.family) && isVisible(profile.password)) {
+    return { state: 'profile', url: location.href };
+}
+const errorNodes = Array.from(document.querySelectorAll(
+    '[role="alert"], [aria-live="assertive"], [data-sonner-toast], .error, [class*="error" i]'
+)).filter(isVisible);
+const errors = errorNodes.map(textOf).filter(Boolean).filter((text, index, all) => all.indexOf(text) === index);
+const emailInput = visibleInputs.find((node) => {
+    const meta = `${node.type || ''} ${node.name || ''} ${node.id || ''} ${node.placeholder || ''} ${node.autocomplete || ''}`.toLowerCase();
+    return meta.includes('email') || meta.includes('e-mail') || meta.includes('mail');
+});
+const buttons = Array.from(document.querySelectorAll('button, [role="button"]'))
+    .filter((node) => isVisible(node) && !node.disabled)
+    .map(textOf).filter(Boolean).slice(0, 8);
+return {
+    state: emailInput ? 'email-form' : 'pending',
+    url: location.href,
+    errors: errors.slice(0, 4),
+    buttons,
+};
+            """
+        )
+        if isinstance(snapshot, dict):
+            last_snapshot = snapshot
+        state = snapshot.get("state") if isinstance(snapshot, dict) else str(snapshot or "")
+        if state in ("verification", "profile"):
+            if log_callback:
+                log_callback(f"[*] 邮箱提交已被接受，页面状态: {state}")
+            return state
+        errors = snapshot.get("errors") or [] if isinstance(snapshot, dict) else []
+        if errors:
+            raise Exception("邮箱提交被 xAI 拒绝: " + " | ".join(str(x) for x in errors[:3]))
+        now = time.time()
+        if log_callback and now - last_log_at >= 3:
+            last_log_at = now
+            buttons = " | ".join(snapshot.get("buttons") or []) if isinstance(snapshot, dict) else ""
+            url = snapshot.get("url") if isinstance(snapshot, dict) else getattr(page, "url", "")
+            log_callback(f"[Debug] 等待验证码页面: state={state or 'unknown'} url={url} buttons={buttons or 'none'}")
+        sleep_with_cancel(0.5, cancel_callback)
+    errors = last_snapshot.get("errors") or []
+    detail = " | ".join(str(x) for x in errors[:3]) or str(last_snapshot.get("state") or "页面未变化")
+    raise Exception(f"邮箱提交后未进入验证码页面: {detail}")
+
+
 def fill_email_and_submit(timeout=45, log_callback=None, cancel_callback=None):
     raise_if_cancelled(cancel_callback)
     email, dev_token = get_email_and_token(log_callback=log_callback)
@@ -2395,7 +2363,7 @@ def fill_email_and_submit(timeout=45, log_callback=None, cancel_callback=None):
     while time.time() < deadline:
         raise_if_cancelled(cancel_callback)
         filled = page.run_js(
-            """
+            r"""
 const email = arguments[0];
 function isVisible(node) {
     if (!node) return false;
@@ -2629,6 +2597,10 @@ return 'enter';
             if log_callback:
                 detail = f" ({clicked})" if isinstance(clicked, str) else ""
                 log_callback(f"[*] 已填写邮箱并提交: {email}{detail}")
+            wait_for_email_submission_result(
+                log_callback=log_callback,
+                cancel_callback=cancel_callback,
+            )
             return email, dev_token
         sleep_with_cancel(0.5, cancel_callback)
     if last_snapshot:
@@ -2792,8 +2764,8 @@ def getTurnstileToken(log_callback=None, cancel_callback=None):
         page.run_js(
             "try { if (window.turnstile && typeof turnstile.reset === 'function') turnstile.reset(); } catch(e) {}"
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        RUNTIME_LOGGER.debug("重置 Turnstile 失败: %s", exc, exc_info=True)
 
     for _ in range(0, 20):
         raise_if_cancelled(cancel_callback)
@@ -2836,15 +2808,15 @@ Object.defineProperty(MouseEvent.prototype, 'screenX', { value: sx });
 Object.defineProperty(MouseEvent.prototype, 'screenY', { value: sy });
                             """
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        RUNTIME_LOGGER.debug("触发 Turnstile DOM 事件失败: %s", exc, exc_info=True)
                     try:
                         body_sr = iframe.ele("tag:body").shadow_root
                         btn = body_sr.ele("tag:input")
                         if btn:
                             btn.click()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        RUNTIME_LOGGER.debug("点击 Turnstile 按钮失败: %s", exc, exc_info=True)
             else:
                 # 兜底：尝试触发页面上可见的 Turnstile 容器
                 page.run_js(
@@ -2856,8 +2828,8 @@ const nodes = Array.from(document.querySelectorAll('div,span,iframe')).filter((n
 if (nodes.length && typeof nodes[0].click === 'function') nodes[0].click();
                     """
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            RUNTIME_LOGGER.debug("读取 Turnstile 状态失败: %s", exc, exc_info=True)
         sleep_with_cancel(1, cancel_callback)
 
     raise Exception("Turnstile 获取 token 失败")
@@ -3146,8 +3118,8 @@ def _iter_cookie_sources():
                 except Exception:
                     url = ""
                 tabs.append((url, tab))
-    except Exception:
-        pass
+    except Exception as exc:
+        RUNTIME_LOGGER.debug("枚举浏览器 Cookie 来源失败: %s", exc, exc_info=True)
 
     # grok.com 标签优先
     ordered = []
@@ -3196,8 +3168,8 @@ def wait_for_grok_com_landing(timeout=90, log_callback=None, cancel_callback=Non
                         if "grok.com" in url:
                             page = tab
                             break
-            except Exception:
-                pass
+            except Exception as exc:
+                RUNTIME_LOGGER.debug("检查 grok.com 标签页失败: %s", exc, exc_info=True)
 
             if page is None:
                 sleep_with_cancel(1, cancel_callback)
@@ -3245,8 +3217,8 @@ return document.cookie.split(';').some(c => c.trim().startsWith('sso='));
             refresh_active_page()
         except RegistrationCancelled:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            RUNTIME_LOGGER.debug("等待 grok.com 落地页状态失败: %s", exc, exc_info=True)
         sleep_with_cancel(1, cancel_callback)
 
     if log_callback:
@@ -3543,8 +3515,8 @@ return String(cfInput.value || '').trim().length;
             raise
         except RegistrationCancelled:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            RUNTIME_LOGGER.debug("读取 SSO Cookie 轮询状态失败: %s", exc, exc_info=True)
 
         sleep_with_cancel(1, cancel_callback)
 
@@ -3561,8 +3533,8 @@ return String(cfInput.value || '').trim().length;
                     if not fallback_sso:
                         fallback_sso = value
                         fallback_domain = domain or "?"
-    except Exception:
-        pass
+    except Exception as exc:
+        RUNTIME_LOGGER.debug("读取 SSO Cookie 备用来源失败: %s", exc, exc_info=True)
 
     if fallback_sso:
         if log_callback:
@@ -3867,148 +3839,27 @@ class GrokRegisterGUI:
         self.log("[!] 用户停止注册")
 
     def run_registration(self, count):
-        try:
-            start_browser(log_callback=self.log)
-            self.log("[*] 浏览器已启动")
-            i = 0
-            retry_count_for_slot = 0
-            max_slot_retry = 3
-            while i < count:
-                if self.should_stop():
-                    break
-                self.log(f"--- 开始第 {i + 1}/{count} 个账号 ---")
-                try:
-                    email = ""
-                    dev_token = ""
-                    code = ""
-                    mail_ok = False
-                    max_mail_retry = 3
-                    for mail_try in range(1, max_mail_retry + 1):
-                        try:
-                            self.log(
-                                f"[*] 1. 打开注册页 (尝试 {mail_try}/{max_mail_retry}"
-                                f" · 邮箱源={get_email_provider()})"
-                            )
-                            open_signup_page(
-                                log_callback=self.log, cancel_callback=self.should_stop
-                            )
-                            self.log("[*] 2. 创建邮箱并提交")
-                            email, dev_token = fill_email_and_submit(
-                                log_callback=self.log, cancel_callback=self.should_stop
-                            )
-                            self.log(f"[*] 邮箱: {email}")
-                            self.log(f"[Debug] 邮箱credential(jwt): {dev_token}")
-                            try:
-                                with open(
-                                    os.path.join(
-                                        os.path.dirname(__file__), "mail_credentials.txt"
-                                    ),
-                                    "a",
-                                    encoding="utf-8",
-                                ) as f:
-                                    f.write(f"{email}\t{dev_token}\n")
-                            except Exception:
-                                pass
-                            self.log("[*] 3. 拉取验证码")
-                            code = fill_code_and_submit(
-                                email,
-                                dev_token,
-                                log_callback=self.log,
-                                cancel_callback=self.should_stop,
-                            )
-                            mail_ok = True
-                            break
-                        except Exception as mail_exc:
-                            msg = str(mail_exc)
-                            if is_mail_related_error(mail_exc) and mail_try < max_mail_retry:
-                                self.log(
-                                    f"[!] 邮箱/验证码失败，自动切换备用源并换邮箱重试: {msg}"
-                                )
-                                if config.get("email_failover", True):
-                                    rotate_email_provider(
-                                        log_callback=self.log, reason=msg[:120]
-                                    )
-                                restart_browser(log_callback=self.log)
-                                sleep_with_cancel(1, self.should_stop)
-                                continue
-                            raise
+        def sync_stats(summary):
+            self.success_count = summary.success
+            self.fail_count = summary.fail
+            self.update_stats()
 
-                    if not mail_ok:
-                        raise Exception("验证码阶段失败，已达到最大重试次数")
-                    self.log(f"[*] 验证码: {code}")
-                    self.log("[*] 4. 填写资料")
-                    profile = fill_profile_and_submit(
-                        log_callback=self.log, cancel_callback=self.should_stop
-                    )
-                    self.log(f"[*] 资料已填: {profile.get('given_name')} {profile.get('family_name')}")
-                    self.log("[*] 5. 等待落到 grok.com 并提取 sso cookie（优先 grok.com 域）")
-                    sso = wait_for_sso_cookie(
-                        log_callback=self.log, cancel_callback=self.should_stop
-                    )
-                    if config.get("enable_nsfw", True):
-                        self.log("[*] 6. 开启 NSFW")
-                        nsfw_ok, nsfw_msg = enable_nsfw_for_token(
-                            sso, log_callback=self.log
-                        )
-                        if nsfw_ok:
-                            self.log(f"[+] NSFW 开启成功: {nsfw_msg}")
-                        else:
-                            self.log(f"[!] NSFW 未开启，继续保存账号: {nsfw_msg}")
-                    self.results.append({"email": email, "sso": sso, "profile": profile})
-                    try:
-                        line = f"{email}----{profile.get('password','')}----{sso}\n"
-                        with open(self.accounts_output_file, "a", encoding="utf-8") as f:
-                            f.write(line)
-                    except Exception as file_exc:
-                        self.log(f"[Debug] 保存账号文件失败: {file_exc}")
-                    add_token_to_grok2api_pools(sso, email=email, log_callback=self.log)
-                    self.success_count += 1
-                    retry_count_for_slot = 0
-                    i += 1
-                    self.log(f"[+] 注册成功: {email}")
-                    if (
-                        self.success_count > 0
-                        and self.success_count % MEMORY_CLEANUP_INTERVAL == 0
-                        and i < count
-                    ):
-                        cleanup_runtime_memory(
-                            log_callback=self.log,
-                            reason=f"已成功 {self.success_count} 个账号，执行定期清理",
-                        )
-                except RegistrationCancelled:
-                    self.log("[!] 注册被用户停止")
-                    break
-                except AccountRetryNeeded as exc:
-                    retry_count_for_slot += 1
-                    if retry_count_for_slot <= max_slot_retry:
-                        self.log(
-                            f"[!] 当前账号流程卡住，重试第 {retry_count_for_slot}/{max_slot_retry} 次: {exc}"
-                        )
-                    else:
-                        self.fail_count += 1
-                        self.log(
-                            f"[-] 当前账号已达到最大重试次数，跳过: {exc}"
-                        )
-                        retry_count_for_slot = 0
-                        i += 1
-                except Exception as exc:
-                    self.fail_count += 1
-                    retry_count_for_slot = 0
-                    i += 1
-                    self.log(f"[-] 注册失败: {exc}")
-                finally:
-                    self.update_stats()
-                    if self.should_stop():
-                        break
-                    if browser is None:
-                        start_browser(log_callback=self.log)
-                    else:
-                        restart_browser(log_callback=self.log)
-                    sleep_with_cancel(1, self.should_stop)
+        def record_result(record):
+            self.results.append(record)
+
+        runner = RegistrationRunner(
+            build_registration_actions(),
+            log_callback=self.log,
+            stop_callback=self.should_stop,
+            stats_callback=sync_stats,
+            result_callback=record_result,
+            memory_cleanup_interval=MEMORY_CLEANUP_INTERVAL,
+        )
+        try:
+            runner.run(count, self.accounts_output_file)
         except Exception as exc:
             self.log(f"[!] 任务异常: {exc}")
         finally:
-            stop_browser()
             self._set_running_ui(False)
             self.log("[*] 任务结束")
 
@@ -4029,147 +3880,55 @@ def cli_log(message):
     print(f"[{timestamp}] {message}", flush=True)
 
 
+def build_registration_actions():
+    return RegistrationActions(
+        start_browser=start_browser,
+        stop_browser=stop_browser,
+        restart_browser=restart_browser,
+        browser_available=lambda: browser is not None,
+        get_email_provider=get_email_provider,
+        open_signup_page=open_signup_page,
+        fill_email_and_submit=fill_email_and_submit,
+        fill_code_and_submit=fill_code_and_submit,
+        fill_profile_and_submit=fill_profile_and_submit,
+        wait_for_sso_cookie=wait_for_sso_cookie,
+        enable_nsfw_for_token=enable_nsfw_for_token,
+        add_token_to_pools=add_token_to_grok2api_pools,
+        rotate_email_provider=rotate_email_provider,
+        is_mail_related_error=is_mail_related_error,
+        sleep_with_cancel=sleep_with_cancel,
+        cleanup_runtime_memory=cleanup_runtime_memory,
+        email_failover_enabled=lambda: bool(config.get("email_failover", True)),
+        nsfw_enabled=lambda: bool(config.get("enable_nsfw", True)),
+        cancelled_error=RegistrationCancelled,
+        retry_error=AccountRetryNeeded,
+    )
+
+
 def run_registration_cli(count):
     controller = CliStopController()
-    success_count = 0
-    fail_count = 0
-    retry_count_for_slot = 0
-    max_slot_retry = 3
     accounts_output_file = os.path.join(
         os.path.dirname(__file__),
         f"accounts_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.txt",
     )
     cli_log(f"[*] 终端模式启动，目标数量: {count}")
     cli_log(f"[*] 成功账号将实时保存到: {accounts_output_file}")
-    try:
-        start_browser(log_callback=cli_log)
-        cli_log("[*] 浏览器已启动")
-        i = 0
-        while i < count:
-            if controller.should_stop():
-                break
-            cli_log(f"--- 开始第 {i + 1}/{count} 个账号 ---")
-            try:
-                email = ""
-                dev_token = ""
-                code = ""
-                mail_ok = False
-                max_mail_retry = 3
-                for mail_try in range(1, max_mail_retry + 1):
-                    try:
-                        cli_log(
-                            f"[*] 1. 打开注册页 (尝试 {mail_try}/{max_mail_retry}"
-                            f" · 邮箱源={get_email_provider()})"
-                        )
-                        open_signup_page(
-                            log_callback=cli_log, cancel_callback=controller.should_stop
-                        )
-                        cli_log("[*] 2. 创建邮箱并提交")
-                        email, dev_token = fill_email_and_submit(
-                            log_callback=cli_log, cancel_callback=controller.should_stop
-                        )
-                        cli_log(f"[*] 邮箱: {email}")
-                        cli_log(f"[Debug] 邮箱credential(jwt): {dev_token}")
-                        try:
-                            with open(
-                                os.path.join(
-                                    os.path.dirname(__file__), "mail_credentials.txt"
-                                ),
-                                "a",
-                                encoding="utf-8",
-                            ) as f:
-                                f.write(f"{email}\t{dev_token}\n")
-                        except Exception:
-                            pass
-                        cli_log("[*] 3. 拉取验证码")
-                        code = fill_code_and_submit(
-                            email,
-                            dev_token,
-                            log_callback=cli_log,
-                            cancel_callback=controller.should_stop,
-                        )
-                        mail_ok = True
-                        break
-                    except Exception as mail_exc:
-                        msg = str(mail_exc)
-                        if is_mail_related_error(mail_exc) and mail_try < max_mail_retry:
-                            cli_log(
-                                f"[!] 邮箱/验证码失败，自动切换备用源并换邮箱重试: {msg}"
-                            )
-                            if config.get("email_failover", True):
-                                rotate_email_provider(
-                                    log_callback=cli_log, reason=msg[:120]
-                                )
-                            restart_browser(log_callback=cli_log)
-                            sleep_with_cancel(1, controller.should_stop)
-                            continue
-                        raise
+    summary = RegistrationSummary()
 
-                if not mail_ok:
-                    raise Exception("验证码阶段失败，已达到最大重试次数")
-                cli_log(f"[*] 验证码: {code}")
-                cli_log("[*] 4. 填写资料")
-                profile = fill_profile_and_submit(
-                    log_callback=cli_log, cancel_callback=controller.should_stop
-                )
-                cli_log(f"[*] 资料已填: {profile.get('given_name')} {profile.get('family_name')}")
-                cli_log("[*] 5. 等待落到 grok.com 并提取 sso cookie（优先 grok.com 域）")
-                sso = wait_for_sso_cookie(
-                    log_callback=cli_log, cancel_callback=controller.should_stop
-                )
-                if config.get("enable_nsfw", True):
-                    cli_log("[*] 6. 开启 NSFW")
-                    nsfw_ok, nsfw_msg = enable_nsfw_for_token(
-                        sso, log_callback=cli_log
-                    )
-                    if nsfw_ok:
-                        cli_log(f"[+] NSFW 开启成功: {nsfw_msg}")
-                    else:
-                        cli_log(f"[!] NSFW 未开启，继续保存账号: {nsfw_msg}")
-                try:
-                    line = f"{email}----{profile.get('password','')}----{sso}\n"
-                    with open(accounts_output_file, "a", encoding="utf-8") as f:
-                        f.write(line)
-                except Exception as file_exc:
-                    cli_log(f"[Debug] 保存账号文件失败: {file_exc}")
-                add_token_to_grok2api_pools(sso, email=email, log_callback=cli_log)
-                success_count += 1
-                retry_count_for_slot = 0
-                i += 1
-                cli_log(f"[+] 注册成功: {email}")
-                cli_log(f"[*] 当前统计: 成功 {success_count} | 失败 {fail_count}")
-                if success_count > 0 and success_count % MEMORY_CLEANUP_INTERVAL == 0 and i < count:
-                    cleanup_runtime_memory(
-                        log_callback=cli_log,
-                        reason=f"已成功 {success_count} 个账号，执行定期清理",
-                    )
-            except RegistrationCancelled:
-                cli_log("[!] 注册被停止")
-                break
-            except AccountRetryNeeded as exc:
-                retry_count_for_slot += 1
-                if retry_count_for_slot <= max_slot_retry:
-                    cli_log(
-                        f"[!] 当前账号流程卡住，重试第 {retry_count_for_slot}/{max_slot_retry} 次: {exc}"
-                    )
-                else:
-                    fail_count += 1
-                    retry_count_for_slot = 0
-                    i += 1
-                    cli_log(f"[-] 当前账号已达到最大重试次数，跳过: {exc}")
-            except Exception as exc:
-                fail_count += 1
-                retry_count_for_slot = 0
-                i += 1
-                cli_log(f"[-] 注册失败: {exc}")
-            finally:
-                if controller.should_stop():
-                    break
-                if browser is None:
-                    start_browser(log_callback=cli_log)
-                else:
-                    restart_browser(log_callback=cli_log)
-                sleep_with_cancel(1, controller.should_stop)
+    def report_stats(current):
+        nonlocal summary
+        summary = current
+        cli_log(f"[*] 当前统计: 成功 {current.success} | 失败 {current.fail}")
+
+    runner = RegistrationRunner(
+        build_registration_actions(),
+        log_callback=cli_log,
+        stop_callback=controller.should_stop,
+        stats_callback=report_stats,
+        memory_cleanup_interval=MEMORY_CLEANUP_INTERVAL,
+    )
+    try:
+        summary = runner.run(count, accounts_output_file)
     except KeyboardInterrupt:
         controller.stop()
         cli_log("[!] 收到 Ctrl+C，正在停止并清理")
@@ -4177,7 +3936,7 @@ def run_registration_cli(count):
         cli_log(f"[!] 任务异常: {exc}")
     finally:
         cleanup_runtime_memory(log_callback=cli_log, reason="任务结束")
-        cli_log(f"[*] 任务结束。成功 {success_count} | 失败 {fail_count}")
+        cli_log(f"[*] 任务结束。成功 {summary.success} | 失败 {summary.fail}")
 
 
 def main_cli():

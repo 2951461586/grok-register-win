@@ -58,6 +58,8 @@ if errorlevel 1 (
 
 :venv_ok
 set "VPY=%CD%\.venv\Scripts\python.exe"
+set "REQ=%CD%\requirements.txt"
+if exist "%CD%\requirements.lock.txt" set "REQ=%CD%\requirements.lock.txt"
 if not exist "%VPY%" (
   echo [ERROR] venv python missing
   goto :fail
@@ -69,10 +71,10 @@ REM ---- deps ----
 if not errorlevel 1 goto :deps_ok
 echo [..] Installing dependencies, first run may take minutes...
 "%VPY%" -m pip install -U pip >>"%LOG%" 2>&1
-"%VPY%" -m pip install -r "%CD%\requirements.txt" >>"%LOG%" 2>&1
+"%VPY%" -m pip install -r "%REQ%" >>"%LOG%" 2>&1
 if errorlevel 1 (
   echo [..] Retry with Tsinghua mirror...
-  "%VPY%" -m pip install -r "%CD%\requirements.txt" -i https://pypi.tuna.tsinghua.edu.cn/simple >>"%LOG%" 2>&1
+  "%VPY%" -m pip install -r "%REQ%" -i https://pypi.tuna.tsinghua.edu.cn/simple >>"%LOG%" 2>&1
 )
 "%VPY%" -c "import flask,DrissionPage,curl_cffi" >nul 2>nul
 if errorlevel 1 (
@@ -99,7 +101,7 @@ echo    2. Pick a working node in Clash
 echo    3. Chrome or Edge installed
 echo.
 echo  Panel:    http://127.0.0.1:8787
-echo  Password: admin
+echo  Access:   local only (set PANEL_AUTH=1 to enable password login)
 echo  Log:      data\logs\start.log
 echo.
 
